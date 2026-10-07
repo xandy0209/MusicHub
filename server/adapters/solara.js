@@ -139,33 +139,23 @@ async function playlistDetail(id) {
 //            批量解析（歌单/歌手/专辑，受整体 deadline 约束）用默认 6000，避免拖慢整批。
 async function songUrl(id, src, timeoutMs = 6000) {
   const source = src && src !== 'netease' ? src : 'netease';
-  // Solara 的 types=url 能给出 FLAC（br 900+），优先使用；
-  // 仅当 Solara 抖动/超时，才回退到「网易云直连接口」拿 MP3，保证歌曲可用（而非被丢弃）。
-  // 已知跳板不可达（isSolaraLikelyDown）时直接跳过 Solara，秒走网易云兜底，免去等待。
-  if (!isSolaraLikelyDown()) {
-    const d = await solaraGet({ types: 'url', source, id: String(id) }, timeoutMs);
-    if (d && d.url) {
-      const url = d.url;
-      const size = d.size || null;
-      // 该 API 的 br 字段不稳定（FLAC 有时标成 1），故格式以 URL 后缀优先判定
-      const lower = url.toLowerCase();
-      let format = 'MP3';
-      if (lower.includes('.flac')) format = 'FLAC';
-      else if (lower.includes('.mp3')) format = 'MP3';
-      else if (typeof d.br === 'number' && d.br >= 700) format = 'FLAC';
-      const br = typeof d.br === 'number' && d.br > 1 ? Math.round(d.br / 1000) : null;
-      return { url, size, br, format };
-    }
-  }
-  // 回退：网易云直连接口（快且稳，不经 Solara 跳板），多数情况给 320kbps MP3。
-  if (source === 'netease') {
-    try {
-      const ne = await neteaseAdapter.songUrl(String(id));
-      if (ne && ne.url) {
-        const neFormat = ne.format && /flac/i.test(ne.format) ? 'FLAC' : 'MP3';
-        return { url: ne.url, size: ne.size ?? null, br: ne.br ?? null, format: neFormat };
-      }
-    } catch { /* 忽略，返回 null */ }
+  // 只向 Solara 跳板取完整直链（FLAC 无损 / 标准版 MP3 均由曲库最高音质返回）。
+  // 若 Solara 拿不到（曲库未收录 / 抖动超时 / 跳板不可达），直接返回 null，
+  // 交由上层标记为「暂无音源 / 待重新解析」——绝不再静默回退到网易云直连接口，
+  // 因为网易云直连对无完整版权的歌曲只返回 30 秒试听片段，会误导用户以为能完整播放。
+  if (isSolaraLikelyDown()) return null;
+  const d = await solaraGet({ types: 'url', source, id: String(id) }, timeoutMs);
+  if (d && d.url) {
+    const url = d.url;
+    const size = d.size || null;
+    // 该 API 的 br 字段不稳定（FLAC 有时标成 1），故格式以 URL 后缀优先判定
+    const lower = url.toLowerCase();
+    let format = 'MP3';
+    if (lower.includes('.flac')) format = 'FLAC';
+    else if (lower.includes('.mp3')) format = 'MP3';
+    else if (typeof d.br === 'number' && d.br >= 700) format = 'FLAC';
+    const br = typeof d.br === 'number' && d.br > 1 ? Math.round(d.br / 1000) : null;
+    return { url, size, br, format };
   }
   return null;
 }

@@ -574,16 +574,10 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
             flac: info.format === 'FLAC',
           };
         }
-        // Solara 抖动/无 FLAC：用预筛拿到的 MP3 保底，避免整首被判无源。
-        if (ne && ne.url) {
-          return {
-            id: String(t.id),
-            size: ne.size ?? null,
-            format: (ne.format || 'MP3').toUpperCase(),
-            br: ne.br ?? null,
-            flac: false,
-          };
-        }
+        // Solara 无 FLAC：改按「歌名 + 歌手」回查一次兜底（仍走 Solara 取链），
+        // 绝不返回预筛里的网易云直连 MP3 —— 那对无版权歌曲只是 30 秒试听片段。
+        const alt = await resolveByName(t.title, t.artist);
+        if (alt && alt.id) return alt;
       }
       // 无 id（如汽水歌单只有歌名）：按「歌名 + 歌手」回查。
       const r = await resolveByName(t.title, t.artist);
