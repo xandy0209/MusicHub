@@ -19,16 +19,35 @@ import { neteaseAdapter } from './netease.js';
 
 const SOLARA_BASE = 'https://music-api.gdstudio.xyz/api.php';
 
-// —— Solara 跳板可用性缓存 ───────────────────────────────────────────────
-// 该跳板是第三方公共服务，稳定性不可控（偶发超时 / 被墙 / 限流）。一旦探测或
-// 实际请求连续失败，就记住「最近 N 分钟内不可用」，期间直接跳过 Solara、走网易云
-// 直连兜底（MP3），避免每次播放/解析都白等 6s 超时。
+// —— Solara 跳板可用性缓存（熔断） ──────────────────────────────────────
+// 该跳板是第三方公共服务，稳定性不可控（偶发超时 / 被墙 / 限流）。跳板不可用时
+// 直接跳过 Solara、走网易云直连兜底（MP3），避免每次播放/解析都白等超时。
+//
+// ⚠️ 熔断必须「容忍偶发抖动」：NAS 侧链路较慢（实测单次搜索 3~5s，取直链同量级），
+// 单次超时并不罕见。若「一次失败即熔断 5 分钟」，就会出现「某首歌超时 → 之后 5 分钟
+// 全部降级 MP3 且顶部弹降级横幅」的假故障（2026-10-07 实测）。故改为：
+//   · 连续失败达 SOLARA_FAIL_THRESHOLD 次才熔断（单次抖动不熔断）；
+//   · 任一次成功立即清零（快速恢复）；
+//   · 熔断窗口仅 60s，过期自动重试，不再长时间锁死。
+let solaraFailCount = 0;
 let solaraFailStamp = 0;
-const SOLARA_DOWN_TTL = 5 * 60 * 1000; // 5 分钟内视为不可用，过期自动恢复重试
+const SOLARA_FAIL_THRESHOLD = 3;   // 连续 3 次失败才熔断
+const SOLARA_DOWN_TTL = 60 * 1000; // 熔断后 60s 自动恢复重试（原为 5 分钟，过长）
+
 export function isSolaraLikelyDown() {
   return solaraFailStamp > 0 && Date.now() - solaraFailStamp < SOLARA_DOWN_TTL;
 }
+function noteSolaraSuccess() {
+  solaraFailCount = 0;
+  solaraFailStamp = 0;
+}
+function noteSolaraFailure() {
+  solaraFailCount += 1;
+  if (solaraFailCount >= SOLARA_FAIL_THRESHOLD) solaraFailStamp = Date.now();
+}
+// 外部显式判定的「确不可用」（如深探活失败）：立即熔断。
 export function markSolaraUnreachable() {
+  solaraFailCount = SOLARA_FAIL_THRESHOLD;
   solaraFailStamp = Date.now();
 }
 
@@ -53,14 +72,14 @@ async function solaraGet(params, timeoutMs = 6000) {
     });
     const text = await r.text();
     try {
-      solaraFailStamp = 0; // 一次成功即认为跳板恢复可用
+      noteSolaraSuccess(); // 一次成功即清零失败计数、认为跳板可用
       return JSON.parse(text);
     } catch {
-      solaraFailStamp = Date.now(); // 返回非 JSON（被拦截/上游崩）→ 记失败
+      noteSolaraFailure(); // 返回非 JSON（被拦截/上游崩）→ 记一次失败
       return null;
     }
   } catch {
-    solaraFailStamp = Date.now(); // 超时或网络错 → 记失败
+    noteSolaraFailure(); // 超时或网络错 → 记一次失败
     return null;
   } finally {
     clearTimeout(timer);
@@ -116,14 +135,15 @@ async function playlistDetail(id) {
 }
 
 // 直链：统一用 netease 源（可靠完整音轨，免登录）
-async function songUrl(id, src) {
+// timeoutMs：单曲直链（用户点击播放/下载，可多等一会儿）传较大值如 9000；
+//            批量解析（歌单/歌手/专辑，受整体 deadline 约束）用默认 6000，避免拖慢整批。
+async function songUrl(id, src, timeoutMs = 6000) {
   const source = src && src !== 'netease' ? src : 'netease';
   // Solara 的 types=url 能给出 FLAC（br 900+），优先使用；
   // 仅当 Solara 抖动/超时，才回退到「网易云直连接口」拿 MP3，保证歌曲可用（而非被丢弃）。
-  // 超时从 15s 收紧到 6s（不重试），限流时快速失败转回退，避免单首阻塞 30s。
-  // 已知跳板不可达（isSolaraLikelyDown）时直接跳过 Solara，秒走网易云兜底，免去 6s 等待。
+  // 已知跳板不可达（isSolaraLikelyDown）时直接跳过 Solara，秒走网易云兜底，免去等待。
   if (!isSolaraLikelyDown()) {
-    const d = await solaraGet({ types: 'url', source, id: String(id) }, 6000);
+    const d = await solaraGet({ types: 'url', source, id: String(id) }, timeoutMs);
     if (d && d.url) {
       const url = d.url;
       const size = d.size || null;

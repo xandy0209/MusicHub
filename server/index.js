@@ -290,12 +290,14 @@ async function importPlaylistRoute(req, res) {
 app.get('/api/playlist/import', importPlaylistRoute);
 
 // 单曲直链信息
+// 注：这是「用户点击播放/下载」的按需解析入口，无外层 deadline，可给跳板更宽裕的超时
+// （9s）以适配 NAS 慢链路，尽量拿到 FLAC；批量解析走各自的短超时 + 整体 deadline。
 app.get('/api/song/url', async (req, res) => {
   const { platform, id, src } = req.query;
   const adapter = adapterMap[String(platform)];
   if (!adapter || !adapter.connected) return res.status(404).json({ error: '平台未接入' });
   try {
-    const info = await adapter.songUrl(String(id), src ? String(src) : undefined);
+    const info = await adapter.songUrl(String(id), src ? String(src) : undefined, 9000);
     if (!info || !info.url) return res.status(404).json({ error: '未获取到直链（可能无版权或需登录）' });
     res.json(info);
   } catch (e) {
