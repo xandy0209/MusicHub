@@ -265,7 +265,9 @@ export default function App() {
   async function resolveSong(song: Song): Promise<Song> {
     if (song.format || song.resolveFailed) return song;
     try {
-      const info = await resolveSongUrl(song.id, song.src || 'netease');
+      // 传时长（毫秒→秒）给后端做短片段识别；无时长则后端按无时长处理。
+      const durSec = song.duration ? Math.round(song.duration / 1000) : null;
+      const info = await resolveSongUrl(song.id, song.src || 'netease', durSec);
       if (!info || !info.url) throw new Error('无可用直链');
       const updated: Song = {
         ...song,
@@ -284,6 +286,11 @@ export default function App() {
       mergeSongResolution(failed);
       return failed;
     }
+  }
+
+  // 单首「重新解析」：清除该曲的失败标记后重新取链（Solara 上游时变，重试常能拿到完整直链）。
+  async function retrySong(song: Song): Promise<void> {
+    await resolveSong({ ...song, resolveFailed: false });
   }
 
   // 并发受限地按需解析一批曲目（用于批量下载），整体时限避免长尾拖死。
@@ -649,6 +656,7 @@ export default function App() {
         onDownloadSong={handleDownloadSong}
         onDownloadSongs={handleDownloadSongs}
         onRetryActive={() => { if (activeTabId) void loadTab(activeTabId); }}
+        onRetrySong={retrySong}
       />
 
       {/* 右侧边缘图标栏：下载记录 / 播放记录 / 设置 */}

@@ -20,6 +20,8 @@ interface SongRowProps {
   selectable?: boolean;
   selected?: boolean;
   onToggleSelect?: () => void;
+  /** 单首「重新解析」：仅当 resolveFailed（暂无音源）时渲染入口 */
+  onRetry?: () => void;
 }
 
 export default function SongRow({
@@ -31,6 +33,7 @@ export default function SongRow({
   selectable = false,
   selected = false,
   onToggleSelect,
+  onRetry,
 }: SongRowProps) {
   // 按钮是否禁用：仅当「按需解析尝试过且失败（无可用音源）」才置灰禁用。
   // 未解析（format 为空但 resolveFailed 未标记）时按钮可用，点击后实时取完整 FLAC 直链。
@@ -80,24 +83,37 @@ export default function SongRow({
       </div>
 
       <div className="song-row__actions">
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onPlay}
-          disabled={unavailable}
-          aria-label={isPlaying ? `暂停 ${song.title}` : `播放 ${song.title}`}
-        >
-          {isPlaying ? <PauseGlyph /> : <PlayIcon />}
-        </button>
-        <button
-          type="button"
-          className="icon-btn icon-btn--ghost"
-          onClick={onDownload}
-          disabled={unavailable || isDownloading}
-          aria-label={`下载 ${song.title}`}
-        >
-          {isDownloading ? <span className="spinner" /> : <DownloadIcon />}
-        </button>
+        {unavailable && onRetry ? (
+          <button
+            type="button"
+            className="retry-btn"
+            onClick={onRetry}
+            aria-label={`重新解析 ${song.title}`}
+          >
+            重新解析
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onPlay}
+              disabled={unavailable}
+              aria-label={isPlaying ? `暂停 ${song.title}` : `播放 ${song.title}`}
+            >
+              {isPlaying ? <PauseGlyph /> : <PlayIcon />}
+            </button>
+            <button
+              type="button"
+              className="icon-btn icon-btn--ghost"
+              onClick={onDownload}
+              disabled={unavailable || isDownloading}
+              aria-label={`下载 ${song.title}`}
+            >
+              {isDownloading ? <span className="spinner" /> : <DownloadIcon />}
+            </button>
+          </>
+        )}
       </div>
     </article>
   );

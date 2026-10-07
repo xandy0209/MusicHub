@@ -564,7 +564,9 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
           return alt && alt.id ? alt : null;
         }
         // 有音源：先尝试 Solara 升 FLAC（能出 FLAC 就用 FLAC）。
-        const info = await solaraAdapter.songUrl(String(t.id), 'netease');
+        const info = await solaraAdapter.songUrl(String(t.id), 'netease', 6000, {
+          duration: t.duration ? t.duration / 1000 : null,
+        });
         if (info && info.url) {
           return {
             id: String(t.id),
@@ -676,9 +678,12 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
       flac: false,
       resolved: false,
       pending,
+      // 已尝试但无完整音源（限流 / 未收录 / 仅截断片段）：标记 resolveFailed，
+      // 前端据此渲染「暂无音源」并提供单首「重新解析」入口；待解析(pending)未确认，不标记。
+      resolveFailed: !pending,
       reason: pending
         ? '待解析（点击播放 / 下载时再取音源）'
-        : '上游音源暂时不可用（限流或未收录），可点「重新解析」',
+        : '上游音源暂时不可用（限流 / 未收录 / 仅截断片段），可点「重新解析」',
       fromPlatform,
     };
   }

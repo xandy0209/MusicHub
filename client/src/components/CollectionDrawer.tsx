@@ -37,12 +37,14 @@ interface DrawerProps {
   onDownloadSongs: (songs: Song[]) => void;
   /** 当前标签「重新解析」：上游限流多为偶发，保留一次主动重试入口 */
   onRetryActive?: () => void;
+  /** 单首「重新解析」：针对「暂无音源」的曲目，清除失败标记后重试取链 */
+  onRetrySong?: (s: Song) => void;
 }
 
 export default function CollectionDrawer({
   open, tabs, activeTabId, playingId, downloadingIds,
   onSelectTab, onCloseTab, onCloseAll,
-  onPlaySong, onDownloadSong, onDownloadSongs, onRetryActive,
+  onPlaySong, onDownloadSong, onDownloadSongs, onRetryActive, onRetrySong,
 }: DrawerProps) {
   // Esc 关闭整个抽屉（全部标签）
   useEffect(() => {
@@ -297,6 +299,7 @@ export default function CollectionDrawer({
                   onToggleSelect={() => toggleSelectOne(s.id)}
                   onPlay={() => onPlaySong(s)}
                   onDownload={() => onDownloadSong(s)}
+                  onRetry={onRetrySong ? () => onRetrySong(s) : undefined}
                 />
               ))}
             </div>

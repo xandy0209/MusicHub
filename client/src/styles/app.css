@@ -511,6 +511,22 @@ a { color: inherit; }
 .icon-btn--ghost:hover { background: var(--color-paper-3); color: var(--color-ink); border-color: var(--color-neutral); }
 .icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
+/* 单首「重新解析」入口：仅对「暂无音源」曲目显示 */
+.retry-btn {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 18px;
+  border: var(--rule-hair) solid var(--color-accent);
+  background: transparent;
+  color: var(--color-accent);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color var(--dur-short) var(--ease-out), color var(--dur-short) var(--ease-out);
+}
+.retry-btn:hover { background: var(--color-accent); color: var(--color-accent-ink); }
+.retry-btn:active { transform: translateY(1px); }
+
 /* ── 卡片网格（歌单 / 歌手 / 专辑） ── */
 .card-grid {
   display: grid;

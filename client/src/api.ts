@@ -94,9 +94,11 @@ export interface SongUrlInfo {
   br: number | null;
   format: string | null;
 }
-export function resolveSongUrl(id: string, src = 'netease'): Promise<SongUrlInfo> {
+export function resolveSongUrl(id: string, src = 'netease', duration: number | null = null): Promise<SongUrlInfo> {
   const p = new URLSearchParams({ platform: 'solara', id: String(id) });
   p.set('src', src);
+  // dur：曲目真实时长（秒），用于后端短片段识别；不传则由后端按无时长处理。
+  if (duration) p.set('dur', String(Math.round(duration)));
   return get<SongUrlInfo>(`${BASE}/song/url?${p.toString()}`);
 }
 

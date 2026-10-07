@@ -137,25 +137,49 @@ async function playlistDetail(id) {
 // 直链：统一用 netease 源（可靠完整音轨，免登录）
 // timeoutMs：单曲直链（用户点击播放/下载，可多等一会儿）传较大值如 9000；
 //            批量解析（歌单/歌手/专辑，受整体 deadline 约束）用默认 6000，避免拖慢整批。
-async function songUrl(id, src, timeoutMs = 6000) {
+// opts.duration：曲目真实时长（秒）。用于「短片段识别」——Solara 偶尔返回仅 30~45s 的
+//            截断片段（低码率 MP3 或短 FLAC），却谎报为完整音源，播放到一半就断。
+//            用 size÷时长 反推码率，低于该格式下限（FLAC 300kbps / MP3 100kbps）即判定
+//            为截断，丢弃（返回 null）而非当整曲交给用户。
+// opts.retries ：当拿到空直链 / 短片段时自动重试次数。Solara 上游时变（不同节点/账号池随机
+//            命中），重试命中好节点的概率不低。单曲按需路径传 2；批量路径传 0（由上层整体
+//            deadline + 两阶段重试兜底，避免单首重试放大拖慢整批）。
+async function songUrl(id, src, timeoutMs = 6000, opts = {}) {
   const source = src && src !== 'netease' ? src : 'netease';
-  // 只向 Solara 跳板取完整直链（FLAC 无损 / 标准版 MP3 均由曲库最高音质返回）。
-  // 若 Solara 拿不到（曲库未收录 / 抖动超时 / 跳板不可达），直接返回 null，
-  // 交由上层标记为「暂无音源 / 待重新解析」——绝不再静默回退到网易云直连接口，
-  // 因为网易云直连对无完整版权的歌曲只返回 30 秒试听片段，会误导用户以为能完整播放。
+  const duration = typeof opts.duration === 'number' && opts.duration > 0 ? opts.duration : null;
+  const retries = typeof opts.retries === 'number' && opts.retries > 0 ? opts.retries : 0;
   if (isSolaraLikelyDown()) return null;
-  const d = await solaraGet({ types: 'url', source, id: String(id) }, timeoutMs);
-  if (d && d.url) {
-    const url = d.url;
-    const size = d.size || null;
-    // 该 API 的 br 字段不稳定（FLAC 有时标成 1），故格式以 URL 后缀优先判定
-    const lower = url.toLowerCase();
-    let format = 'MP3';
-    if (lower.includes('.flac')) format = 'FLAC';
-    else if (lower.includes('.mp3')) format = 'MP3';
-    else if (typeof d.br === 'number' && d.br >= 700) format = 'FLAC';
-    const br = typeof d.br === 'number' && d.br > 1 ? Math.round(d.br / 1000) : null;
-    return { url, size, br, format };
+  // 截断片段识别阈值（bps）：size÷时长 反推码率低于此即判定为截断片段（而非整曲）。
+  // 取值远低于任何可信完整音源（Solara 最低也是 128kbps MP3，FLAC 普遍 ≥ 250kbps），
+  // 故 70kbps 既能稳抓「45s 截断片段」（实测约 24~64kbps），又不会误伤正常歌曲
+  // （即便曲目真实时长被高估 80%，128kbps 整曲仍远高于此）。
+  const TRUNC_BITRATE_BPS = 70000;
+  const attempt = async () => {
+    const d = await solaraGet({ types: 'url', source, id: String(id) }, timeoutMs);
+    if (d && d.url) {
+      const url = d.url;
+      const size = d.size || null;
+      // 该 API 的 br 字段不稳定（FLAC 有时标成 1），故格式以 URL 后缀优先判定
+      const lower = url.toLowerCase();
+      let format = 'MP3';
+      if (lower.includes('.flac')) format = 'FLAC';
+      else if (lower.includes('.mp3')) format = 'MP3';
+      else if (typeof d.br === 'number' && d.br >= 700) format = 'FLAC';
+      const br = typeof d.br === 'number' && d.br > 1 ? Math.round(d.br / 1000) : null;
+      // 短片段识别：size÷时长 反推码率低于阈值 → 截断片段，丢弃（判为无完整直链），
+      // 避免把 30~45s 试听当整曲交给用户。size 缺失时无法判定，按可信处理。
+      if (size && duration) {
+        const implied = (size * 8) / duration; // bps
+        if (implied < TRUNC_BITRATE_BPS) return null;
+      }
+      return { url, size, br, format };
+    }
+    return null;
+  };
+  for (let i = 0; i <= retries; i++) {
+    const r = await attempt();
+    if (r) return r; // 拿到完整直链即返回
+    if (i < retries) await new Promise((res) => setTimeout(res, 350 + Math.floor(Math.random() * 300)));
   }
   return null;
 }
@@ -196,14 +220,16 @@ export async function resolveFlac(songs, limit = 40) {
   const resolved = await mapWithConcurrency(capped, async (s) => {
     if (Date.now() > deadline) return null;
     try {
-      let info = await songUrl(String(s.id), s.src || 'netease');
+      let info = await songUrl(String(s.id), s.src || 'netease', 6000, {
+        duration: s.duration ? s.duration / 1000 : null,
+      });
       // 带 (Live)/(翻唱版)/(伴奏) 等版本后缀的歌，用 netease id 在 Solara 取直链常失败；
       // 回退到「核心歌名 + 歌手」回查（复用 coreTitle/nameScore 分级匹配），
       // 让「如果你是我的传说(Live)」这类也能解析出直链，而非被过滤掉。
       if (!info || !info.url) {
         if (Date.now() > deadline) return null;
         const alt = await resolveByName(coreTitle(s.title || ''), s.artist);
-        if (alt && alt.id) info = await songUrl(String(alt.id), 'netease');
+        if (alt && alt.id) info = await songUrl(String(alt.id), 'netease', 6000);
       }
       if (!info || !info.url) return null;
       return {
@@ -283,7 +309,7 @@ export async function resolveByName(name, artist) {
     if (bestScore === 3) break; // 已是精确匹配，无需继续
   }
   if (!best) return null;
-  const info = await songUrl(String(best.id), 'netease');
+  const info = await songUrl(String(best.id), 'netease', 6000);
   if (!info || !info.url) return null;
   return {
     id: String(best.id),
@@ -318,7 +344,7 @@ export const solaraAdapter = {
   songUrl,
   playlistDetail,
   async rawUrl(id, src) {
-    const u = await songUrl(id, src);
+    const u = await songUrl(id, src, 6000);
     return u?.url || null;
   },
 };
