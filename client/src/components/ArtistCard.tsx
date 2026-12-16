@@ -1,4 +1,5 @@
 import type { Artist } from '../types';
+import { coverUrl } from '../api';
 
 interface ArtistCardProps {
   artist: Artist;
@@ -17,7 +18,7 @@ export default function ArtistCard({ artist, platformName, onOpen }: ArtistCardP
     >
       <img
         className="card__cover card__cover--round"
-        src={artist.avatar || ''}
+        src={coverUrl(artist.avatar)}
         alt=""
         loading="lazy"
         onError={(e) => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden'; }}

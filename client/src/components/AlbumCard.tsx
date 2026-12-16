@@ -1,4 +1,5 @@
 import type { Album } from '../types';
+import { coverUrl } from '../api';
 
 interface AlbumCardProps {
   album: Album;
@@ -17,7 +18,7 @@ export default function AlbumCard({ album, platformName, onOpen }: AlbumCardProp
     >
       <img
         className="card__cover"
-        src={album.cover || ''}
+        src={coverUrl(album.cover)}
         alt=""
         loading="lazy"
         onError={(e) => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden'; }}

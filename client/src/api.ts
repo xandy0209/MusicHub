@@ -84,6 +84,18 @@ export function playUrl(platform: string, id: string, src?: string): string {
   return `${BASE}/play?${p.toString()}`;
 }
 
+// 封面图：统一走后端 /api/cover 代理。
+// 原因：网易/QQ 等图片 CDN 会被部分运营商劫持（302 到封禁页）或直接 reset，
+// 浏览器 <img> 直连必然拿不到图；后端 Node 侧却能正常取回，故由后端代取。
+export function coverUrl(cover?: string | null): string {
+  const u = (cover || '').trim();
+  if (!u) return '';
+  // 已是本地/后端地址或 data uri 的，原样返回
+  if (u.startsWith('/') || u.startsWith('data:') || u.startsWith('blob:')) return u;
+  return `${BASE}/cover?url=${encodeURIComponent(u)}`;
+}
+
+
 // 按需解析单曲直链信息：把 id 经 Solara 跳板解析为完整 FLAC 直链。
 // 用于「搜索只聚合、点击时再取链」的按需解析模式。
 // src 为原始音源（netease / joox / bilibili），必须透传，否则 Joox/哔哩哔哩 等源的

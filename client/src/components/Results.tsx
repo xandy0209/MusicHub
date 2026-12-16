@@ -21,6 +21,8 @@ interface ResultsProps {
   onOpenPlaylist: (p: Playlist) => void;
   onOpenArtist: (a: Artist) => void;
   onOpenAlbum: (al: Album) => void;
+  /** 正在解析音源的曲目 id（用于播放按钮转圈反馈） */
+  resolvingId?: string | null;
 }
 
 const TABS: { key: ResultTab; label: string }[] = [
@@ -35,6 +37,7 @@ export default function Results(props: ResultsProps) {
     results, loading, error, query, activeTab, onTabChange,
     playingId, downloadingIds, platformName,
     onPlaySong, onDownloadSong, onDownloadSongs, onOpenPlaylist, onOpenArtist, onOpenAlbum,
+    resolvingId,
   } = props;
 
   const counts = results
@@ -112,6 +115,7 @@ export default function Results(props: ResultsProps) {
             onOpenArtist={onOpenArtist}
             onOpenAlbum={onOpenAlbum}
             query={query}
+            resolvingId={resolvingId}
           />
         </>
       )}
@@ -122,6 +126,7 @@ export default function Results(props: ResultsProps) {
 function TabBody({
   tab, results, playingId, downloadingIds, platformName,
   onPlaySong, onDownloadSong, onDownloadSongs, onOpenPlaylist, onOpenArtist, onOpenAlbum, query,
+  resolvingId,
 }: {
   tab: ResultTab;
   results: SearchResults;
@@ -135,6 +140,7 @@ function TabBody({
   onOpenArtist: (a: Artist) => void;
   onOpenAlbum: (al: Album) => void;
   query: string;
+  resolvingId?: string | null;
 }) {
   if (tab === 'song') {
     if (results.songs.length === 0) return <EmptyTab query={query} noun="单曲" degraded={results.degraded} reason={results.reason} />;
@@ -146,6 +152,7 @@ function TabBody({
         onPlaySong={onPlaySong}
         onDownloadSong={onDownloadSong}
         onDownloadSongs={onDownloadSongs}
+        resolvingId={resolvingId}
       />
     );
   }
@@ -240,7 +247,7 @@ function EmptyTab({ query, noun, degraded, reason }: { query: string; noun: stri
 
 // 搜索结果「单曲」列表：支持勾选 + 一键下载全部 / 下载选中。
 function SongList({
-  songs, playingId, downloadingIds, onPlaySong, onDownloadSong, onDownloadSongs,
+  songs, playingId, downloadingIds, onPlaySong, onDownloadSong, onDownloadSongs, resolvingId,
 }: {
   songs: Song[];
   playingId: string | null;
@@ -248,6 +255,7 @@ function SongList({
   onPlaySong: (s: Song) => void;
   onDownloadSong: (s: Song) => void;
   onDownloadSongs: (songs: Song[]) => void;
+  resolvingId?: string | null;
 }) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   // 可选 = 尚未确认无音源的曲目：未解析（点击时实时取直链）与已解析的都可勾选、可批量下载；
@@ -294,6 +302,7 @@ function SongList({
             song={s}
             isPlaying={playingId === s.id}
             isDownloading={downloadingIds.has(s.id)}
+            resolving={resolvingId === s.id}
             selectable
             selected={selectedIds.has(s.id)}
             onToggleSelect={() => toggleSelectOne(s.id)}

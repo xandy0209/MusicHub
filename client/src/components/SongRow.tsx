@@ -1,6 +1,6 @@
 import type { Song } from '../types';
 import { PlayIcon, DownloadIcon } from './Icons';
-import { formatDuration, formatSize } from '../api';
+import { formatDuration, formatSize, coverUrl } from '../api';
 
 const SRC_LABEL: Record<string, string> = {
   netease: '网易云',
@@ -22,6 +22,8 @@ interface SongRowProps {
   onToggleSelect?: () => void;
   /** 单首「重新解析」：仅当 resolveFailed（暂无音源）时渲染入口 */
   onRetry?: () => void;
+  /** 该曲正在解析音源（首次解析可达 10s+，转圈给即时反馈） */
+  resolving?: boolean;
 }
 
 export default function SongRow({
@@ -34,6 +36,7 @@ export default function SongRow({
   selected = false,
   onToggleSelect,
   onRetry,
+  resolving = false,
 }: SongRowProps) {
   // 按钮是否禁用：仅当「按需解析尝试过且失败（无可用音源）」才置灰禁用。
   // 未解析（format 为空但 resolveFailed 未标记）时按钮可用，点击后实时取完整 FLAC 直链。
@@ -53,7 +56,7 @@ export default function SongRow({
         </label>
       )}
       {song.cover ? (
-        <img className="song-row__cover" src={song.cover} alt="" loading="lazy" width={48} height={48} />
+        <img className="song-row__cover" src={coverUrl(song.cover)} alt="" loading="lazy" width={48} height={48} />
       ) : (
         <div className="song-row__cover" aria-hidden />
       )}
@@ -98,10 +101,10 @@ export default function SongRow({
               type="button"
               className="icon-btn"
               onClick={onPlay}
-              disabled={unavailable}
-              aria-label={isPlaying ? `暂停 ${song.title}` : `播放 ${song.title}`}
+              disabled={unavailable || resolving}
+              aria-label={resolving ? `正在解析 ${song.title}` : isPlaying ? `暂停 ${song.title}` : `播放 ${song.title}`}
             >
-              {isPlaying ? <PauseGlyph /> : <PlayIcon />}
+              {resolving ? <span className="spinner" /> : isPlaying ? <PauseGlyph /> : <PlayIcon />}
             </button>
             <button
               type="button"

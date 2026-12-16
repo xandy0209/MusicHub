@@ -1,6 +1,6 @@
 import type { Song } from '../types';
 import { PlayIcon, DownloadIcon } from './Icons';
-import { formatDuration } from '../api';
+import { formatDuration, coverUrl } from '../api';
 
 interface PlayerBarProps {
   song: Song | null;
@@ -24,7 +24,7 @@ export default function PlayerBar({
     <div className={`player${drawerOpen ? ' player--shifted' : ''}`} role="region" aria-label="播放器">
       <div className="player__left">
         {song.cover ? (
-          <img className="player__cover" src={song.cover} alt="" />
+          <img className="player__cover" src={coverUrl(song.cover)} alt="" />
         ) : (
           <div className="player__cover" aria-hidden />
         )}

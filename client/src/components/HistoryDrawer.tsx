@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import type { Song } from '../types';
 import { CloseIcon, MusicIcon, TrashIcon } from './Icons';
+import { coverUrl } from '../api';
 
 export interface HistoryItem {
   key: string;
@@ -99,7 +100,7 @@ export default function HistoryDrawer({
             return (
               <div className={`rec-item${playing ? ' rec-item--playing' : ''}`} key={it.key}>
                 {it.song.cover ? (
-                  <img className="rec-item__cover" src={it.song.cover} alt="" loading="lazy" />
+                  <img className="rec-item__cover" src={coverUrl(it.song.cover)} alt="" loading="lazy" />
                 ) : (
                   <span className="rec-item__cover rec-item__cover--empty"><MusicIcon /></span>
                 )}

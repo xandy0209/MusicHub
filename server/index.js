@@ -466,6 +466,113 @@ app.get('/api/save', async (req, res) => {
   }
 });
 
+// —— 封面图代理 ——
+// 背景：部分宽带运营商会劫持/封禁 *.music.126.net 等 CDN（HTTP 302 到运营商封禁页、
+// HTTPS 直接 reset）。浏览器 <img> 是直连，必然失败导致「搜索出来一张图都没有」；
+// 而 Node 端 fetch 能正常取到图。因此在服务端代取一次并回源给前端。
+const COVER_CACHE_MAX = 300;
+const coverCache = new Map(); // url → { buf, type, at }
+const COVER_TTL = 6 * 60 * 60 * 1000;
+
+// 仅允许图片 CDN 主机，避免被当成任意 URL 的开放代理（SSRF）。
+const COVER_HOST_ALLOW = [
+  /(^|\.)music\.126\.net$/i,
+  /(^|\.)126\.net$/i,
+  /(^|\.)127\.net$/i,
+  /(^|\.)y\.qq\.com$/i,
+  /(^|\.)gtimg\.com$/i,
+  /(^|\.)qq\.com$/i,
+  /(^|\.)doubanio\.com$/i,
+  /(^|\.)hdslb\.com$/i,
+  /(^|\.)biliimg\.com$/i,
+  /(^|\.)joox\.com$/i,
+  /(^|\.)kugou\.com$/i,
+  /(^|\.)kuwo\.cn$/i,
+];
+function isAllowedCoverUrl(u) {
+  try {
+    const p = new URL(u);
+    if (p.protocol !== 'http:' && p.protocol !== 'https:') return false;
+    return COVER_HOST_ALLOW.some((re) => re.test(p.hostname));
+  } catch {
+    return false;
+  }
+}
+
+// 1x1 透明 PNG：取图失败时返回它，让 <img> 不显示「破图」图标，
+// 而是透出各封面元素自带的 background 底色（视觉上等同占位块）。
+const BLANK_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGD4DwABBAEAX+XlwwAAAABJRU5ErkJggg==',
+  'base64'
+);
+
+function sendBlankCover(res) {
+  res.set('Content-Type', 'image/png');
+  res.set('Cache-Control', 'public, max-age=300');
+  return res.status(200).end(BLANK_PNG);
+}
+
+app.get('/api/cover', async (req, res) => {
+  const rawParam = String(req.query.url || '');
+  if (!rawParam) return sendBlankCover(res);
+  const raw = rawParam.startsWith('//') ? 'http:' + rawParam : rawParam;
+  if (!isAllowedCoverUrl(raw)) return sendBlankCover(res);
+
+  // 网易云图片原图常达数百 KB～2MB，列表页 60 行会拖到十几秒才出图。
+  // 其 CDN 支持 ?param=WxH 直接返回缩略图（约 5~10KB），故统一改取小图。
+  // sz 由前端按展示尺寸传入（缺省 120），仅对 126.net 生效。
+  let url = raw;
+  try {
+    const p = new URL(raw);
+    if (/(^|\.)music\.126\.net$/i.test(p.hostname) && !p.searchParams.has('param')) {
+      const sz = Math.min(400, Math.max(48, Number(req.query.sz) || 120));
+      p.searchParams.set('param', `${sz}y${sz}`);
+      url = p.toString();
+    }
+  } catch { /* 保持原 url */ }
+
+  const hit = coverCache.get(url);
+  if (hit && Date.now() - hit.at < COVER_TTL) {
+    res.set('Content-Type', hit.type);
+    res.set('Cache-Control', 'public, max-age=86400');
+    return res.status(200).end(hit.buf);
+  }
+
+  try {
+    const up = await fetch(url, {
+      headers: {
+        // 不带浏览器 UA/Referer：网易 CDN 对「像浏览器」的请求反而更严，裸请求最稳。
+        Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!up.ok && up.status !== 206) return sendBlankCover(res);
+    const type = up.headers.get('content-type') || '';
+    if (!/^image\//i.test(type)) return sendBlankCover(res); // 被劫持成 html 时走兜底
+    const buf = Buffer.from(await up.arrayBuffer());
+    if (buf.length < 64) return sendBlankCover(res);
+
+    if (coverCache.size >= COVER_CACHE_MAX) {
+      // 简单 FIFO 淘汰，够用即可
+      const oldest = coverCache.keys().next().value;
+      if (oldest) coverCache.delete(oldest);
+    }
+    coverCache.set(url, { buf, type, at: Date.now() });
+
+    res.set('Content-Type', type);
+    res.set('Cache-Control', 'public, max-age=86400');
+    return res.status(200).end(buf);
+  } catch {
+    // 回源失败时，若有旧缓存就继续用（封面不追求时效）
+    if (hit) {
+      res.set('Content-Type', hit.type);
+      res.set('Cache-Control', 'public, max-age=3600');
+      return res.status(200).end(hit.buf);
+    }
+    return sendBlankCover(res);
+  }
+});
+
 async function pipeMedia(req, res, asAttachment) {
   const { platform, id, src } = req.query;
   const title = String(req.query.title || 'audio');
@@ -501,7 +608,16 @@ async function pipeMedia(req, res, asAttachment) {
     if (!upstream.body) {
       return res.status(502).json({ error: '上游无响应体' });
     }
-    const contentType = upstream.headers.get('content-type') || 'audio/mpeg';
+    // 上游（网易）对 .flac 也常返回 audio/mpeg，部分浏览器会据此误判解码器，
+    // 故按 URL 后缀纠正为真实 MIME；无法判定时沿用上游。
+    let contentType = upstream.headers.get('content-type') || 'audio/mpeg';
+    try {
+      const ext = (new URL(url).pathname.match(/\.([a-z0-9]+)$/i) || [])[1];
+      if (ext && /^(flac|mp3|m4a|aac|ogg|wav)$/i.test(ext)) {
+        const e = ext.toLowerCase();
+        contentType = e === 'flac' ? 'audio/flac' : e === 'm4a' ? 'audio/mp4' : `audio/${e}`;
+      }
+    } catch { /* 保持上游值 */ }
     res.set('Content-Type', contentType);
     res.set('Accept-Ranges', 'bytes');
     if (upstream.status === 206) {

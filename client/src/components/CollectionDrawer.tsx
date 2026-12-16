@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CollectionDetail, DrawerTab, Song } from '../types';
 import SongRow from './SongRow';
 import { CloseIcon } from './Icons';
+import { coverUrl } from '../api';
 
 function Chevron({ dir }: { dir: 'left' | 'right' }) {
   return (
@@ -39,12 +40,14 @@ interface DrawerProps {
   onRetryActive?: () => void;
   /** 单首「重新解析」：针对「暂无音源」的曲目，清除失败标记后重试取链 */
   onRetrySong?: (s: Song) => void;
+  /** 正在解析音源的曲目 id（用于播放按钮转圈反馈） */
+  resolvingId?: string | null;
 }
 
 export default function CollectionDrawer({
   open, tabs, activeTabId, playingId, downloadingIds,
   onSelectTab, onCloseTab, onCloseAll,
-  onPlaySong, onDownloadSong, onDownloadSongs, onRetryActive, onRetrySong,
+  onPlaySong, onDownloadSong, onDownloadSongs, onRetryActive, onRetrySong, resolvingId,
 }: DrawerProps) {
   // Esc 关闭整个抽屉（全部标签）
   useEffect(() => {
@@ -176,7 +179,7 @@ export default function CollectionDrawer({
               {t.cover ? (
                 <img
                   className="dtab__cover"
-                  src={t.cover}
+                  src={coverUrl(t.cover)}
                   alt=""
                   onError={(e) => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden'; }}
                 />
@@ -230,7 +233,7 @@ export default function CollectionDrawer({
             <div className="drawer__hero">
               <img
                 className="drawer__cover"
-                src={detail.cover || ''}
+                src={coverUrl(detail.cover)}
                 alt=""
                 onError={(e) => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden'; }}
               />
@@ -294,6 +297,7 @@ export default function CollectionDrawer({
                   song={s}
                   isPlaying={playingId === s.id}
                   isDownloading={downloadingIds.has(s.id)}
+                  resolving={resolvingId === s.id}
                   selectable
                   selected={selIds.has(s.id)}
                   onToggleSelect={() => toggleSelectOne(s.id)}

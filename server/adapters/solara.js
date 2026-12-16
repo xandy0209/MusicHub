@@ -426,8 +426,11 @@ export const solaraAdapter = {
   },
   songUrl,
   playlistDetail,
-  async rawUrl(id, src) {
-    const u = await songUrl(id, src, 6000);
+  async rawUrl(id, src, timeoutMs = 20000) {
+    // 超时口径必须与 /api/song/url 一致：上游 types=url 正常需 11~17s，
+    // 旧的 6s 会让播放/下载代理必然 404（表现为「点了播放没反应」）。
+    // 命中 urlCache 时立即返回，不受此超时影响。
+    const u = await songUrl(id, src, timeoutMs);
     return u?.url || null;
   },
 };

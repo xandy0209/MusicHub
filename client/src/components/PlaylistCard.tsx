@@ -1,4 +1,5 @@
 import type { Playlist } from '../types';
+import { coverUrl } from '../api';
 
 interface PlaylistCardProps {
   playlist: Playlist;
@@ -11,7 +12,7 @@ export default function PlaylistCard({ playlist, platformName, onOpen }: Playlis
     <button type="button" className="card" onClick={onOpen}>
       <img
         className="card__cover"
-        src={playlist.cover || ''}
+        src={coverUrl(playlist.cover)}
         alt=""
         loading="lazy"
         onError={(e) => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden'; }}

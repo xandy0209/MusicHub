@@ -57,6 +57,9 @@ export default function App() {
   const drawerOpen = drawerTabs.length > 0;
 
   const [toasts, setToasts] = useState<Toast[]>([]);
+  // 正在解析音源的曲目 id：解析最长可达 20s+，必须给持续可见的反馈，
+  // 否则用户会以为「点了播放没反应」。
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   // 断点续播：待定位的起始秒数（仅续播时设置，loadedmetadata 后 seek 再播）
   const pendingSeekRef = useRef<number | null>(null);
@@ -94,10 +97,16 @@ export default function App() {
     return () => { document.body.style.paddingBottom = ''; };
   }, [currentSong]);
 
-  function pushToast(msg: string, tone: Toast['tone'] = 'default') {
+  function pushToast(msg: string, tone: Toast['tone'] = 'default', ttlMs = 4000) {
     const id = ++toastId.current;
     setToasts((t) => [...t, { id, msg, tone }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
+    // ttlMs<=0 表示常驻，需由调用方 dismissToast(id) 收起（用于「解析中…」这类长任务）
+    if (ttlMs > 0) setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), ttlMs);
+    return id;
+  }
+
+  function dismissToast(id: number) {
+    setToasts((t) => t.filter((x) => x.id !== id));
   }
 
   // 前端粗判：是否为歌单分享地址（后端会做精确的平台识别与解析）。
@@ -323,10 +332,17 @@ export default function App() {
     let s = song;
     // 未解析且无失败记录 → 点击时才实时取完整 FLAC 直链
     if (!song.format && !song.resolveFailed) {
-      pushToast('正在解析音源…');
-      s = await resolveSong(song);
+      // 常驻 toast：解析通常 5~25s，固定 4s 的提示会提前消失，造成「没反应」的错觉。
+      const tipId = pushToast('正在解析音源，首次解析可能需要 10 秒以上…', 'default', 0);
+      setResolvingId(song.id);
+      try {
+        s = await resolveSong(song);
+      } finally {
+        setResolvingId(null);
+        dismissToast(tipId);
+      }
       if (s.resolveFailed) {
-        pushToast('该曲目无可用音源', 'error');
+        pushToast('该曲目无可用音源（可能无版权或上游繁忙），可稍后点「重试」', 'error');
         return;
       }
     }
@@ -401,10 +417,16 @@ export default function App() {
     let s = song;
     // 未解析且无失败记录 → 点击时才实时取完整 FLAC 直链
     if (!song.format && !song.resolveFailed) {
-      pushToast('正在解析音源…');
-      s = await resolveSong(song);
+      const tipId = pushToast('正在解析音源，首次解析可能需要 10 秒以上…', 'default', 0);
+      setResolvingId(song.id);
+      try {
+        s = await resolveSong(song);
+      } finally {
+        setResolvingId(null);
+        dismissToast(tipId);
+      }
       if (s.resolveFailed) {
-        pushToast('该曲目无可用音源', 'error');
+        pushToast('该曲目无可用音源（可能无版权或上游繁忙），可稍后点「重试」', 'error');
         return;
       }
     }
@@ -626,6 +648,7 @@ export default function App() {
           onOpenPlaylist={handleOpenPlaylist}
           onOpenArtist={handleOpenArtist}
           onOpenAlbum={handleOpenAlbum}
+          resolvingId={resolvingId}
         />
 
         <Footer />
@@ -657,6 +680,7 @@ export default function App() {
         onDownloadSongs={handleDownloadSongs}
         onRetryActive={() => { if (activeTabId) void loadTab(activeTabId); }}
         onRetrySong={retrySong}
+        resolvingId={resolvingId}
       />
 
       {/* 右侧边缘图标栏：下载记录 / 播放记录 / 设置 */}
@@ -739,6 +763,15 @@ export default function App() {
             const d = audioRef.current?.duration || 0;
             saveHistoryProgress(currentSongRef.current, 0, d);
           }
+        }}
+        // 流本身失败（代理 502 / 直链过期 / 音源被上游回收）时给出明确反馈，
+        // 否则播放条会一直停着，看起来像「点了没反应」。
+        onError={() => {
+          setIsPlaying(false);
+          const code = audioRef.current?.error?.code;
+          // MEDIA_ERR_ABORTED(1) 多为切换歌曲时的正常中断，不打扰用户
+          if (code === 1) return;
+          pushToast('音频加载失败：音源可能已过期，请重新点击播放重试', 'error');
         }}
         hidden
       />
