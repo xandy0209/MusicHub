@@ -17,7 +17,9 @@
 
 import { neteaseAdapter } from './netease.js';
 
-const SOLARA_BASE = 'https://music-api.gdstudio.xyz/api.php';
+// 对齐 Solara 2.0：接口基址可通过环境变量指向自建/反代节点（其 /proxy 同样接受
+// ?types=... 参数），默认仍用公共 GD 音乐台。
+const SOLARA_BASE = process.env.SOLARA_API_BASE || 'https://music-api.gdstudio.xyz/api.php';
 
 // —— Solara 跳板可用性缓存（熔断） ──────────────────────────────────────
 // 该跳板是第三方公共服务，稳定性不可控（偶发超时 / 被墙 / 限流）。跳板不可用时
@@ -43,6 +45,23 @@ const SOLARA_DOWN_TTL = 15 * 1000; // 熔断后仅 15s 即自动重试，快速�
 const URL_CACHE_TTL = 10 * 60 * 1000;
 const URL_CACHE_STALE = 30 * 60 * 1000; // 上游故障时最多容忍 30 分钟的旧链接
 const urlCache = new Map(); // key: `${source}:${id}` → { info, at }
+
+// —— 搜索短缓存（对齐 Solara 2.0 的智能缓存策略）——
+// 上游 2.0 明确做了「只缓存有效搜索结果、空结果/错误不缓存、故障时可回源旧值」。
+// 本项目同样处理：5 分钟内同关键词直接命中；上游 503/521 时最多回退 1 小时内的旧结果。
+// 注意：只缓存 types=search，直链有独立缓存（时效更短）。
+const SEARCH_CACHE_TTL = 5 * 60 * 1000;
+const SEARCH_CACHE_STALE = 60 * 60 * 1000;
+const searchCache = new Map(); // key: 归一化查询串 → { data, at }
+function searchCacheKey(params) {
+  const u = new URLSearchParams();
+  Object.keys(params)
+    .sort()
+    .forEach((k) => {
+      if (params[k] != null && params[k] !== '') u.set(k, String(params[k]));
+    });
+  return u.toString();
+}
 
 export function isSolaraLikelyDown() {
   return solaraFailStamp > 0 && Date.now() - solaraFailStamp < SOLARA_DOWN_TTL;
@@ -77,23 +96,49 @@ function solaraUrl(params) {
 }
 
 async function solaraGet(params, timeoutMs = 6000) {
+  const isSearch = params.types === 'search';
+  const key = isSearch ? searchCacheKey(params) : null;
+  const cached = key ? searchCache.get(key) : null;
+  const cacheAge = cached ? Date.now() - cached.at : Infinity;
+  // 新鲜缓存直接返回，省掉一次 11~17s 的上游请求。
+  if (cached && cacheAge < SEARCH_CACHE_TTL) return cached.data;
+
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const r = await fetch(solaraUrl(params), {
-      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+      // 与 Solara 2.0 的代理保持一致：Meting UA，部分节点对浏览器 UA 更敏感。
+      headers: { 'User-Agent': 'Meting/1.5.0', Accept: 'application/json' },
       signal: ctrl.signal,
     });
     const text = await r.text();
-    try {
-      noteSolaraSuccess(); // 一次成功即清零失败计数、认为跳板可用
-      return JSON.parse(text);
-    } catch {
-      noteSolaraFailure(); // 返回非 JSON（被拦截/上游崩）→ 记一次失败
+    if (!r.ok) {
+      noteSolaraFailure();
+      if (cached && cacheAge < SEARCH_CACHE_STALE) return cached.data;
       return null;
     }
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      noteSolaraFailure(); // 返回非 JSON（被拦截/上游崩）→ 记一次失败
+      if (cached && cacheAge < SEARCH_CACHE_STALE) return cached.data;
+      return null;
+    }
+    noteSolaraSuccess();
+    // 只缓存「有效搜索结果」：空数组/错误对象不写缓存（与上游 2.0 一致），
+    // 否则一次 API 繁忙就会把空结果锁 5 分钟。
+    if (isSearch && Array.isArray(data) && data.length > 0) {
+      searchCache.set(key, { data, at: Date.now() });
+      if (searchCache.size > 500) {
+        const oldest = searchCache.keys().next().value;
+        if (oldest) searchCache.delete(oldest);
+      }
+    }
+    return data;
   } catch {
     noteSolaraFailure(); // 超时或网络错 → 记一次失败
+    if (cached && cacheAge < SEARCH_CACHE_STALE) return cached.data;
     return null;
   } finally {
     clearTimeout(timer);
