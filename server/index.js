@@ -127,6 +127,14 @@ const SEARCH_SOURCES = [
 ];
 const SEARCH_SOURCE_IDS = SEARCH_SOURCES.map((s) => s.id);
 
+// 聚合搜索短缓存（对齐 Solara 2.0 的智能缓存）：
+// - 2 分钟内同关键词/同源/同数量直接命中；
+// - 上游整体失败时，可回退 15 分钟内的旧结果并在响应里标 stale；
+// - 只缓存「有内容且未降级」的结果，避免把空结果/错误锁死。
+const SEARCH_RESULT_TTL = 2 * 60 * 1000;
+const SEARCH_RESULT_STALE = 15 * 60 * 1000;
+const searchResultCache = new Map(); // key → { data, at }
+
 app.get('/api/search-sources', (_req, res) => {
   res.json(SEARCH_SOURCES);
 });
@@ -175,6 +183,15 @@ app.get('/api/search', async (req, res) => {
     ? Array.from(new Set(sourcesParam.split(',').map((s) => s.trim()).filter((s) => SEARCH_SOURCE_IDS.includes(s))))
     : SEARCH_SOURCE_IDS.slice();
   const sources = chosen.length ? chosen : SEARCH_SOURCE_IDS.slice(); // 空数组兜底为全部
+
+  const doResolve = String(req.query.resolve || '0') === '1';
+  const searchKey = `${type}|${q}|${limit}|${sources.slice().sort().join(',')}`;
+  const cached = doResolve ? null : searchResultCache.get(searchKey);
+  const cachedAge = cached ? Date.now() - cached.at : Infinity;
+  if (cached && cachedAge < SEARCH_RESULT_TTL) {
+    clearTimeout(safetyTimer);
+    return res.json({ ...cached.data, cached: true });
+  }
 
   const needSongs = type === 'all' || type === 'song';
   const needPlaylists = type === 'all' || type === 'playlist';
@@ -247,7 +264,6 @@ app.get('/api/search', async (req, res) => {
   // 单曲解析策略：默认「前端按需解析」（resolve=0）——搜索阶段只聚合去重即返回，
   // FLAC 直链在用户点击播放/下载时再经 /api/song/url 实时获取，把首屏从 ~19s 压到 ~4s。
   // 传 resolve=1 才在搜索阶段内联解析（保留旧行为，便于调试或兼容旧调用方）。
-  const doResolve = String(req.query.resolve || '0') === '1';
   if (doResolve && aggregated.songs.length) {
     aggregated.songs = await resolveFlac(aggregated.songs, limit);
   } else {
@@ -265,6 +281,23 @@ app.get('/api/search', async (req, res) => {
   aggregated.playlists = dedupeById(aggregated.playlists);
   // 暴露曲库跳板可用性，便于前端展示「已降级为网易云直连（MP3）」提示。
   aggregated.solaraDown = isSolaraLikelyDown();
+
+  // 上游整体故障时，优先返回 15 分钟内的旧结果（比空列表/降级更可用）。
+  if (aggregated.degraded && cached && cachedAge < SEARCH_RESULT_STALE) {
+    clearTimeout(safetyTimer);
+    if (!res.headersSent) return res.json({ ...cached.data, cached: true, stale: true });
+  }
+
+  // 只缓存「有内容且未降级」的结果；空结果/上游错误不写缓存。
+  const hasContent =
+    aggregated.songs.length + aggregated.playlists.length + aggregated.artists.length + aggregated.albums.length > 0;
+  if (!doResolve && !aggregated.degraded && hasContent) {
+    searchResultCache.set(searchKey, { data: aggregated, at: Date.now() });
+    if (searchResultCache.size > 200) {
+      const oldest = searchResultCache.keys().next().value;
+      if (oldest) searchResultCache.delete(oldest);
+    }
+  }
 
   clearTimeout(safetyTimer);
   if (res.headersSent) return; // 已被超时安全网返回，主逻辑结果丢弃
