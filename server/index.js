@@ -10,6 +10,7 @@ import { adapters, adapterMap, listPlatforms } from './adapters/index.js';
 import { solaraAdapter, resolveFlac, probe as probeSolara, markSolaraUnreachable, isSolaraLikelyDown } from './adapters/solara.js';
 import { neteaseAdapter, probe as probeNetease, probeDetail as probeNeteaseDetail } from './adapters/netease.js';
 import { playlistImport, isPlaylistUrl, searchPlaylists, synthesizePlaylistUrl, getArtistSongs, getAlbumSongs } from './adapters/playlist-import.js';
+import { enqueuePrefetch, dropPrefetch, prefetchStats } from './prefetch.js';
 
 // 全局兜底：各平台适配器都会对外网做 fetch，第三方库/上游偶发异常
 // （如未捕获的 unhandledRejection）不应拖垮整个后端。仅记录、不让进程退出。
@@ -329,6 +330,8 @@ app.get('/api/song/url', async (req, res) => {
   const { platform, id, src, dur } = req.query;
   const adapter = adapterMap[String(platform)];
   if (!adapter || !adapter.connected) return res.status(404).json({ error: '平台未接入' });
+  // 用户点击优先：若这首歌还在预热队列里排队，先摘掉，避免「用户等、后台还在替它重试」。
+  dropPrefetch(String(id), src ? String(src) : undefined);
   // dur：曲目真实时长（秒），用于短片段识别；retries：空直链/截断时自动重试（上游时变）。
   const durNum = dur && !Number.isNaN(Number(dur)) ? Number(dur) : null;
   try {
@@ -351,6 +354,19 @@ app.get('/api/song/url', async (req, res) => {
     res.status(502).json({ error: e.message });
   }
 });
+
+// 直链预热：前端把「当前这一屏最可能被点的若干首」交给后端，后台按低并发依次解析，
+// 写入 urlCache（新鲜期 10 分钟）。用户随后点击时 /api/song/url 直接命中缓存，
+// 从 10~17 秒降到几十毫秒。返回体里 ready 是本来就在新鲜期内的曲目，前端可据此立刻点亮徽标。
+app.post('/api/prefetch', (req, res) => {
+  const { items, reset } = req.body || {};
+  if (!Array.isArray(items)) return res.status(400).json({ error: '缺少 items' });
+  // 上限 200 条：预热是「帮用户抢时间」的优化，不能变成批量解析入口去压上游。
+  const r = enqueuePrefetch(items.slice(0, 200), { reset: !!reset });
+  return res.json({ ...r, stats: prefetchStats() });
+});
+
+app.get('/api/prefetch/stats', (_req, res) => res.json(prefetchStats()));
 
 // 歌单详情：由「平台 + id」合成分享地址，复用统一解析链路（解析曲目 → Solara 出 FLAC）。
 app.get('/api/playlist/detail', async (req, res) => {

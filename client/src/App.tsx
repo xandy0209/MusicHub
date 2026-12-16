@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Platform, ResultTab, SearchResults, Song, Playlist, Artist, Album, CollectionDetail, DrawerTab, CollectionKind } from './types';
 import {
-  fetchPlatforms, search, importPlaylist, fetchPlaylistDetail, fetchArtistSongs, fetchAlbumSongs, playUrl, downloadUrl, resolveSongUrl, saveSong, fetchSearchSources,
+  fetchPlatforms, search, importPlaylist, fetchPlaylistDetail, fetchArtistSongs, fetchAlbumSongs, playUrl, downloadUrl, resolveSongUrl, saveSong, fetchSearchSources, prefetchSongs,
 } from './api';
 import Nav from './components/Nav';
 import Hero from './components/Hero';
@@ -140,6 +140,8 @@ export default function App() {
     try {
       const data = await search(q, 'all', resultLimit, selectedSources);
       setResults(data);
+      // 预先替用户把最可能被点的几首解析好（后端后台低并发进行，不阻塞搜索渲染）。
+      warmUpSongs(data.songs);
       const order: ResultTab[] = ['song', 'playlist', 'artist', 'album'];
       const first = order.find((k) =>
         k === 'song' ? data.songs.length
@@ -174,6 +176,8 @@ export default function App() {
             : t
         )
       );
+      // 抽屉里这批曲目就是用户接下来会点的，同样预热前几首。
+      warmUpSongs(detail.songs);
     } catch (e) {
       const msg = e instanceof Error ? e.message : '加载失败';
       // 保留错误原因到标签：抽屉内显示错误态 + 重试按钮。
@@ -300,6 +304,23 @@ export default function App() {
   // 单首「重新解析」：清除该曲的失败标记后重新取链（Solara 上游时变，重试常能拿到完整直链）。
   async function retrySong(song: Song): Promise<void> {
     await resolveSong({ ...song, resolveFailed: false });
+  }
+
+  // —— 直链预热 ——
+  // 把「当前这一屏最可能被点的前几首」交给后端后台解析，用户真正点播放时直接命中
+  // 后端的 urlCache（新鲜期 10 分钟），从 10~17 秒降到几十毫秒。
+  // 为什么不预热整屏：直链只活 20~30 分钟，预热太多到用户点开时早已过期，纯属白烧上游。
+  const PREFETCH_LIMIT = 10;
+  function warmUpSongs(songs: Song[]) {
+    const items = songs
+      .filter((s) => !s.format && !s.resolveFailed) // 已解析/已确认无源的都不必预热
+      .slice(0, PREFETCH_LIMIT)
+      .map((s) => ({
+        id: s.id,
+        src: s.src || 'netease',
+        duration: s.duration ? Math.round(s.duration / 1000) : null,
+      }));
+    if (items.length) void prefetchSongs(items, true);
   }
 
   // 并发受限地按需解析一批曲目（用于批量下载），整体时限避免长尾拖死。

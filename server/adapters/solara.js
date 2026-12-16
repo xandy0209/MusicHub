@@ -45,6 +45,8 @@ const SOLARA_DOWN_TTL = 15 * 1000; // 熔断后仅 15s 即自动重试，快速�
 const URL_CACHE_TTL = 10 * 60 * 1000;
 const URL_CACHE_STALE = 30 * 60 * 1000; // 上游故障时最多容忍 30 分钟的旧链接
 const urlCache = new Map(); // key: `${source}:${id}` → { info, at }
+// 同曲解析去重：key 相同则复用同一个 Promise（预热队列与用户点击常撞同一首）。
+const inflightSongs = new Map(); // key: `${source}:${id}` → { promise, byUser }
 
 // —— 搜索短缓存（对齐 Solara 2.0 的智能缓存策略）——
 // 上游 2.0 明确做了「只缓存有效搜索结果、空结果/错误不缓存、故障时可回源旧值」。
@@ -207,6 +209,9 @@ async function songUrl(id, src, timeoutMs = 6000, opts = {}) {
   const source = src && src !== 'netease' ? src : 'netease';
   const duration = typeof opts.duration === 'number' && opts.duration > 0 ? opts.duration : null;
   const retries = typeof opts.retries === 'number' && opts.retries > 0 ? opts.retries : 0;
+  // 是否为「用户主动触发」（点击播放/下载）。预热请求传 false。
+  // 区别：预热可以复用进行中的请求、也可以被用户请求抢占；用户请求绝不能因预热失败而失败。
+  const byUser = opts.byUser !== false;
   // 1) 新鲜缓存直接命中（且跳过慢请求）。放在熔断判断之前：
   //    即使熔断窗口内，已有直链的歌也应能继续播放。
   const cacheKey = `${source}:${id}`;
@@ -218,49 +223,74 @@ async function songUrl(id, src, timeoutMs = 6000, opts = {}) {
     if (cached && cacheAge < URL_CACHE_STALE) return cached.info;
     return null;
   }
-  // 截断片段识别阈值（bps）：size÷时长 反推码率低于此即判定为截断片段（而非整曲）。
-  // 取值远低于任何可信完整音源（Solara 最低也是 128kbps MP3，FLAC 普遍 ≥ 250kbps），
-  // 故 70kbps 既能稳抓「45s 截断片段」（实测约 24~64kbps），又不会误伤正常歌曲
-  // （即便曲目真实时长被高估 80%，128kbps 整曲仍远高于此）。
-  const TRUNC_BITRATE_BPS = 70000;
-  const attempt = async () => {
-    const d = await solaraGet({ types: 'url', source, id: String(id) }, timeoutMs);
-    if (d && d.url) {
-      const url = d.url;
-      const size = d.size || null;
-      // 该 API 的 br 字段不稳定（FLAC 有时标成 1），故格式以 URL 后缀优先判定
-      const lower = url.toLowerCase();
-      let format = 'MP3';
-      if (lower.includes('.flac')) format = 'FLAC';
-      else if (lower.includes('.mp3')) format = 'MP3';
-      else if (typeof d.br === 'number' && d.br >= 700) format = 'FLAC';
-      const br = typeof d.br === 'number' && d.br > 1 ? Math.round(d.br / 1000) : null;
-      // 短片段识别：size÷时长 反推码率低于阈值 → 截断片段，丢弃（判为无完整直链），
-      // 避免把 30~45s 试听当整曲交给用户。size 缺失时无法判定，按可信处理。
-      if (size && duration) {
-        const implied = (size * 8) / duration; // bps
-        if (implied < TRUNC_BITRATE_BPS) return null;
-      }
-      const info = { url, size, br, format };
-      urlCache.set(cacheKey, { info, at: Date.now() });
-      // 简单容量控制，避免长期运行无限增长（5000 条约数百 KB）。
-      if (urlCache.size > 5000) {
-        const oldest = urlCache.keys().next().value;
-        if (oldest) urlCache.delete(oldest);
-      }
-      return info;
-    }
-    return null;
-  };
-  for (let i = 0; i <= retries; i++) {
-    const r = await attempt();
-    if (r) return r; // 拿到完整直链即返回
-    // 退避：上游 503/限流时给节点切换一点时间，而不是立刻再撞一次。
-    if (i < retries) await new Promise((res) => setTimeout(res, 600 * (i + 1) + Math.floor(Math.random() * 300)));
+  // 同曲去重：预热队列与用户点击经常撞上同一首，复用一个 Promise 可省掉一次
+  // 十几秒的上游往返。预热绝不重复发起；用户请求等待后若仍失败，再自己按更强的
+  // 超时/重试参数走一遍（不能让预热的弱参数决定用户的结果）。
+  const pending = inflightSongs.get(cacheKey);
+  if (pending) {
+    if (!byUser) return pending.promise;
+    const shared = await pending.promise.catch(() => null);
+    if (shared) return shared;
   }
-  // 3) 全部失败：若之前解析过这首歌，用旧链接兜底（URL 通常 20~30 分钟有效）。
-  if (cached && cacheAge < URL_CACHE_STALE) return cached.info;
-  return null;
+  const entry = { byUser };
+  entry.promise = (async () => {
+    // 截断片段识别阈值（bps）：size÷时长 反推码率低于此即判定为截断片段（而非整曲）。
+    // 取值远低于任何可信完整音源（Solara 最低也是 128kbps MP3，FLAC 普遍 ≥ 250kbps），
+    // 故 70kbps 既能稳抓「45s 截断片段」（实测约 24~64kbps），又不会误伤正常歌曲
+    // （即便曲目真实时长被高估 80%，128kbps 整曲仍远高于此）。
+    const TRUNC_BITRATE_BPS = 70000;
+    const attempt = async () => {
+      const d = await solaraGet({ types: 'url', source, id: String(id) }, timeoutMs);
+      if (d && d.url) {
+        const url = d.url;
+        const size = d.size || null;
+        // 该 API 的 br 字段不稳定（FLAC 有时标成 1），故格式以 URL 后缀优先判定
+        const lower = url.toLowerCase();
+        let format = 'MP3';
+        if (lower.includes('.flac')) format = 'FLAC';
+        else if (lower.includes('.mp3')) format = 'MP3';
+        else if (typeof d.br === 'number' && d.br >= 700) format = 'FLAC';
+        const br = typeof d.br === 'number' && d.br > 1 ? Math.round(d.br / 1000) : null;
+        // 短片段识别：size÷时长 反推码率低于阈值 → 截断片段，丢弃（判为无完整直链），
+        // 避免把 30~45s 试听当整曲交给用户。size 缺失时无法判定，按可信处理。
+        if (size && duration) {
+          const implied = (size * 8) / duration; // bps
+          if (implied < TRUNC_BITRATE_BPS) return null;
+        }
+        const info = { url, size, br, format };
+        urlCache.set(cacheKey, { info, at: Date.now() });
+        // 简单容量控制，避免长期运行无限增长（5000 条约数百 KB）。
+        if (urlCache.size > 5000) {
+          const oldest = urlCache.keys().next().value;
+          if (oldest) urlCache.delete(oldest);
+        }
+        return info;
+      }
+      return null;
+    };
+    for (let i = 0; i <= retries; i++) {
+      const r = await attempt();
+      if (r) return r; // 拿到完整直链即返回
+      // 退避：上游 503/限流时给节点切换一点时间，而不是立刻再撞一次。
+      if (i < retries) await new Promise((res) => setTimeout(res, 600 * (i + 1) + Math.floor(Math.random() * 300)));
+    }
+    // 3) 全部失败：若之前解析过这首歌，用旧链接兜底（URL 通常 20~30 分钟有效）。
+    if (cached && cacheAge < URL_CACHE_STALE) return cached.info;
+    return null;
+  })();
+  inflightSongs.set(cacheKey, entry);
+  try {
+    return await entry.promise;
+  } finally {
+    if (inflightSongs.get(cacheKey) === entry) inflightSongs.delete(cacheKey);
+  }
+}
+
+// 供预热队列判断：该曲是否已在新鲜期内命中缓存（命中就无需再解析）。
+export function hasFreshUrl(id, src) {
+  const source = src && src !== 'netease' ? src : 'netease';
+  const c = urlCache.get(`${source}:${id}`);
+  return !!(c && Date.now() - c.at < URL_CACHE_TTL);
 }
 
 // —— 并发控制 ──────────────────────────────────────────────────────────

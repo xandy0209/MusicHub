@@ -114,6 +114,27 @@ export function resolveSongUrl(id: string, src = 'netease', duration: number | n
   return get<SongUrlInfo>(`${BASE}/song/url?${p.toString()}`);
 }
 
+// 直链预热：把「当前这一屏最可能被点的几首」交给后端后台解析。
+// 后端按低并发依次取链并写入其 urlCache（新鲜期 10 分钟），用户随后点击即命中缓存，
+// 从 10~17 秒降到几十毫秒。失败、超时都不影响主流程，故这里静默吞掉错误。
+export interface PrefetchItem {
+  id: string;
+  src?: string;
+  duration?: number | null;
+}
+export async function prefetchSongs(items: PrefetchItem[], reset = false): Promise<void> {
+  if (!items.length) return;
+  try {
+    await fetch(`${BASE}/prefetch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items, reset }),
+    });
+  } catch {
+    /* 预热属于优化，失败无需打扰用户 */
+  }
+}
+
 // 下载：返回带附件头的代理地址，交给浏览器保存。
 export function downloadUrl(platform: string, id: string, title: string, src?: string): string {
   const p = new URLSearchParams({ platform, id, title });
