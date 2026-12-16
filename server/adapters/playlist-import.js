@@ -515,13 +515,14 @@ const PARSERS = {
   migu: parseMigu,
 };
 
-async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 6000) {
+async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 26000) {
   const pool = tracks.slice(0, limit);
   const out = new Array(pool.length);
   // 整体截止：详情解析是重活（80 首逐首取直链，本地可达 20s+）。在受限网络 / 外网反代
   // 场景下极易超过网关超时 → 前端请求失败 → 抽屉整片空白。这里设整体 deadline，
   // 到点即停，未及解析的曲目保留为「待解析」条目（前端点击播放 / 下载时再按需解析），
-  // 截止 + 尾部在飞请求，总时长约 9s，确保不会拖爆外网反代。
+  // 截止 + 尾部在飞请求，总时长约 27.5s（上游 2026-12 起单次取链 11~17s，
+  // 原 6s 窗口会导致「整表全灰」，已放宽；未及解析的曲目仍可点播放按需解析）。
   const deadline = Date.now() + deadlineMs;
   // 记录「真正尝试过解析」的曲目，用于区分「待解析」（被 deadline 截断）
   // 与「已尝试但确认无源」（上游限流 / 曲库未收录）。
@@ -564,7 +565,7 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
           return alt && alt.id ? alt : null;
         }
         // 有音源：先尝试 Solara 升 FLAC（能出 FLAC 就用 FLAC）。
-        const info = await solaraAdapter.songUrl(String(t.id), 'netease', 6000, {
+        const info = await solaraAdapter.songUrl(String(t.id), 'netease', 12000, {
           duration: t.duration ? t.duration / 1000 : null,
         });
         if (info && info.url) {
@@ -617,6 +618,8 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
     // 并发过高会被上游（Solara 跳板）限流，反而导致「整表全灰」，
     // 因此这里用 6 路；漏掉的部分交给第二阶段补。
     let idx = 0;
+    // 实测（2026-12-16）：12 路并发时 Solara 只能成 6 首，且大量请求拖到超时；
+    // 6 路并发时单首成功率明显更高。故回到 6 路 + 26s 窗口，允许跑完两轮。
     const CONC = 6;
     async function runner() {
       while (idx < pool.length) {

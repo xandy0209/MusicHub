@@ -299,11 +299,20 @@ app.get('/api/song/url', async (req, res) => {
   // dur：曲目真实时长（秒），用于短片段识别；retries：空直链/截断时自动重试（上游时变）。
   const durNum = dur && !Number.isNaN(Number(dur)) ? Number(dur) : null;
   try {
-    const info = await adapter.songUrl(String(id), src ? String(src) : undefined, 9000, {
+    const info = await adapter.songUrl(String(id), src ? String(src) : undefined, 22000, {
       duration: durNum,
-      retries: 2,
+      retries: 1,
     });
-    if (!info || !info.url) return res.status(404).json({ error: '未获取到直链（可能无版权或需登录）' });
+    if (!info || !info.url) {
+      // 区分「上游故障」与「这首歌确实没有音源」，前端可给出不同提示。
+      if (isSolaraLikelyDown()) {
+        return res.status(503).json({
+          error: '音源解析服务（Solara）暂时不稳定，请稍后重试',
+          code: 'UPSTREAM_UNAVAILABLE',
+        });
+      }
+      return res.status(404).json({ error: '未获取到直链（可能无版权或需登录）' });
+    }
     res.json(info);
   } catch (e) {
     res.status(502).json({ error: e.message });

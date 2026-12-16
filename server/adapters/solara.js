@@ -31,8 +31,18 @@ const SOLARA_BASE = 'https://music-api.gdstudio.xyz/api.php';
 //   · 熔断窗口仅 60s，过期自动重试，不再长时间锁死。
 let solaraFailCount = 0;
 let solaraFailStamp = 0;
-const SOLARA_FAIL_THRESHOLD = 3;   // 连续 3 次失败才熔断
-const SOLARA_DOWN_TTL = 60 * 1000; // 熔断后 60s 自动恢复重试（原为 5 分钟，过长）
+// 上游 2026-12 起明显变慢（实测单次取链 11~17s），且会间歇吐 503。
+// 请求级失败不再自动熔断，只有深探活确认不可达才短路；窗口仍保持较短。
+const SOLARA_FAIL_THRESHOLD = 5;   // 深探活判定时使用的阈值标记
+const SOLARA_DOWN_TTL = 15 * 1000; // 熔断后仅 15s 即自动重试，快速自愈
+
+// —— 直链短缓存 ——
+// Solara 返回的 URL 本身带时效（约 20~30 分钟），缓存 10 分钟足够安全。
+// 作用：① 同一首歌反复播放/下载不再重打慢接口；② 上游突然 503 时，
+// 刚解析过的歌仍可用缓存直链播放，而不是整站瞬间「暂无音源」。
+const URL_CACHE_TTL = 10 * 60 * 1000;
+const URL_CACHE_STALE = 30 * 60 * 1000; // 上游故障时最多容忍 30 分钟的旧链接
+const urlCache = new Map(); // key: `${source}:${id}` → { info, at }
 
 export function isSolaraLikelyDown() {
   return solaraFailStamp > 0 && Date.now() - solaraFailStamp < SOLARA_DOWN_TTL;
@@ -42,8 +52,12 @@ function noteSolaraSuccess() {
   solaraFailStamp = 0;
 }
 function noteSolaraFailure() {
+  // 只累计用于诊断，**不再自动打开全局熔断**。
+  // 原因（2026-12-16 实测）：上游变慢后，一次歌单解析的前 5 个请求就可能
+  // 全部超过 15s → 触发熔断 → 后面 160 多首在毫秒内被判「无源」，
+  // 形成「一首都没解析出来」的假故障。请求级失败应由各自超时/重试处理，
+  // 只有深探活明确判定不可达（markSolaraUnreachable）才值得全局短路。
   solaraFailCount += 1;
-  if (solaraFailCount >= SOLARA_FAIL_THRESHOLD) solaraFailStamp = Date.now();
 }
 // 外部显式判定的「确不可用」（如深探活失败）：立即熔断。
 export function markSolaraUnreachable() {
@@ -148,7 +162,17 @@ async function songUrl(id, src, timeoutMs = 6000, opts = {}) {
   const source = src && src !== 'netease' ? src : 'netease';
   const duration = typeof opts.duration === 'number' && opts.duration > 0 ? opts.duration : null;
   const retries = typeof opts.retries === 'number' && opts.retries > 0 ? opts.retries : 0;
-  if (isSolaraLikelyDown()) return null;
+  // 1) 新鲜缓存直接命中（且跳过慢请求）。放在熔断判断之前：
+  //    即使熔断窗口内，已有直链的歌也应能继续播放。
+  const cacheKey = `${source}:${id}`;
+  const cached = urlCache.get(cacheKey);
+  const cacheAge = cached ? Date.now() - cached.at : Infinity;
+  if (cached && cacheAge < URL_CACHE_TTL) return cached.info;
+  // 2) 熔断窗口内：不打扰上游，但可用「稍旧」的缓存兜底。
+  if (isSolaraLikelyDown()) {
+    if (cached && cacheAge < URL_CACHE_STALE) return cached.info;
+    return null;
+  }
   // 截断片段识别阈值（bps）：size÷时长 反推码率低于此即判定为截断片段（而非整曲）。
   // 取值远低于任何可信完整音源（Solara 最低也是 128kbps MP3，FLAC 普遍 ≥ 250kbps），
   // 故 70kbps 既能稳抓「45s 截断片段」（实测约 24~64kbps），又不会误伤正常歌曲
@@ -172,15 +196,25 @@ async function songUrl(id, src, timeoutMs = 6000, opts = {}) {
         const implied = (size * 8) / duration; // bps
         if (implied < TRUNC_BITRATE_BPS) return null;
       }
-      return { url, size, br, format };
+      const info = { url, size, br, format };
+      urlCache.set(cacheKey, { info, at: Date.now() });
+      // 简单容量控制，避免长期运行无限增长（5000 条约数百 KB）。
+      if (urlCache.size > 5000) {
+        const oldest = urlCache.keys().next().value;
+        if (oldest) urlCache.delete(oldest);
+      }
+      return info;
     }
     return null;
   };
   for (let i = 0; i <= retries; i++) {
     const r = await attempt();
     if (r) return r; // 拿到完整直链即返回
-    if (i < retries) await new Promise((res) => setTimeout(res, 350 + Math.floor(Math.random() * 300)));
+    // 退避：上游 503/限流时给节点切换一点时间，而不是立刻再撞一次。
+    if (i < retries) await new Promise((res) => setTimeout(res, 600 * (i + 1) + Math.floor(Math.random() * 300)));
   }
+  // 3) 全部失败：若之前解析过这首歌，用旧链接兜底（URL 通常 20~30 分钟有效）。
+  if (cached && cacheAge < URL_CACHE_STALE) return cached.info;
   return null;
 }
 
@@ -216,11 +250,11 @@ export async function resolveFlac(songs, limit = 40) {
   const capped = unique.slice(0, limit);
   // 整体截止：上游限流时避免长尾拖死整次搜索。超时的歌直接返回 null
   // （format 为空，前端显示「暂无音源」并可点击重试），不再无限等待。
-  const deadline = Date.now() + 10000;
+  const deadline = Date.now() + 22000;
   const resolved = await mapWithConcurrency(capped, async (s) => {
     if (Date.now() > deadline) return null;
     try {
-      let info = await songUrl(String(s.id), s.src || 'netease', 6000, {
+      let info = await songUrl(String(s.id), s.src || 'netease', 15000, {
         duration: s.duration ? s.duration / 1000 : null,
       });
       // 带 (Live)/(翻唱版)/(伴奏) 等版本后缀的歌，用 netease id 在 Solara 取直链常失败；
@@ -229,7 +263,7 @@ export async function resolveFlac(songs, limit = 40) {
       if (!info || !info.url) {
         if (Date.now() > deadline) return null;
         const alt = await resolveByName(coreTitle(s.title || ''), s.artist);
-        if (alt && alt.id) info = await songUrl(String(alt.id), 'netease', 6000);
+        if (alt && alt.id) info = await songUrl(String(alt.id), 'netease', 15000);
       }
       if (!info || !info.url) return null;
       return {
@@ -261,29 +295,33 @@ export async function resolveByName(name, artist) {
   const qn = norm(name);
   const qc = coreTitle(name); // 去版本后缀的核心歌名
   const qa = String(artist || '').split('/').map(norm).filter(Boolean);
-  // 已知跳板不可达时直接跳过 Solara 搜索，走下方网易云兜底链路，避免白等超时。
-  let data = isSolaraLikelyDown()
-    ? []
-    : await solaraGet({ types: 'search', source: 'netease', name, count: '10', pages: '1' }, 6000);
-  if (!Array.isArray(data)) data = [];
-
-  // 兜底链路：Solara 抖动/限流时（data 为空），改用「网易云直连接口」按名找候选。
-  // 该接口不依赖 Solara（实测快且稳），可避免上游一挂就「整张列表全灰」；
-  // 找到的仍是网易云 id，交给 songUrl 时优先试 Solara 拿 FLAC、失败再退直连 MP3。
-  if (!data.length) {
-    try {
-      const ne = await neteaseAdapter.search(name, 'song', 30);
-      const list = (ne && ne.songs) || [];
-      if (list.length) {
-        data = list.map((x) => ({
-          id: x.id,
-          name: x.title,
-          artist: Array.isArray(x.artist) ? x.artist : String(x.artist || '').split('/'),
-        }));
-      }
-    } catch {
-      /* 忽略：下方统一返回 null */
+  // 候选来源顺序很关键：先走「网易云搜索」拿候选 id（约 1~3s，稳定），
+  // 再交给 songUrl 向 Solara 取完整直链。
+  // 旧实现先问 Solara 的 types=search，而该接口 2026-12 起单次要 11~15s，
+  // 加上取链又是一次 11~15s，两步串行必然超过歌单 20s 截止 → 整表「暂无音源」。
+  // 注意：这里只借用网易云的「搜索元数据」，播放直链仍只从 Solara 取，不会产生 30s 试听。
+  let data = [];
+  try {
+    const ne = await neteaseAdapter.search(name, 'song', 30);
+    const list = (ne && ne.songs) || [];
+    if (list.length) {
+      data = list.map((x) => ({
+        id: x.id,
+        name: x.title,
+        artist: Array.isArray(x.artist) ? x.artist : String(x.artist || '').split('/'),
+      }));
     }
+  } catch {
+    /* 网易云搜索失败时再用 Solara 搜索兜底 */
+  }
+
+  // 兜底：网易云搜索也没结果时，才向 Solara 要候选（慢，但聊胜于无）。
+  if (!data.length && !isSolaraLikelyDown()) {
+    const d = await solaraGet(
+      { types: 'search', source: 'netease', name, count: '10', pages: '1' },
+      15000,
+    );
+    if (Array.isArray(d)) data = d;
   }
   if (!data.length) return null;
 
@@ -309,7 +347,7 @@ export async function resolveByName(name, artist) {
     if (bestScore === 3) break; // 已是精确匹配，无需继续
   }
   if (!best) return null;
-  const info = await songUrl(String(best.id), 'netease', 6000);
+  const info = await songUrl(String(best.id), 'netease', 15000);
   if (!info || !info.url) return null;
   return {
     id: String(best.id),
