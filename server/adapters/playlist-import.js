@@ -12,7 +12,7 @@
 
 import { neteaseAdapter } from './netease.js';
 import { parseQishuiShareUrl } from './qishui.js';
-import { resolveByName, solaraAdapter } from './solara.js';
+import { resolveByName, solaraAdapter, isSolaraLikelyDown, isSolaraHardDown } from './solara.js';
 
 const UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
@@ -660,9 +660,12 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
     new Promise((resolve) => setTimeout(resolve, deadlineMs + 1500)),
   ]);
 
-  // 仍未解析：保留条目避免列表无声变空，并区分两种情况——
+  // 仍未解析：保留条目避免列表无声变空，并区分三种情况——
   //   · pending（未及解析，被 deadline 截断）：前端可点击按需解析；
-  //   · 已尝试但确认无源（上游限流 / 曲库确实未收录）：提示可「重新解析」。
+  //   · 已尝试但确认无源（上游限流 / 曲库确实未收录）：提示可「重新解析」；
+  //   · 上游整体故障：整表都没解析出来是服务挂了，绝不能标成「暂无音源」——
+  //     否则 160 首歌会一起变成「无版权」，用户会误以为曲库全废（2026-12-16 实测）。
+  const upstreamDown = isSolaraLikelyDown() || isSolaraHardDown();
   for (let i = 0; i < pool.length; i++) {
     if (out[i]) continue;
     const t = pool[i];
@@ -681,11 +684,15 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
       br: null,
       flac: false,
       resolved: false,
-      pending,
+      pending: pending || upstreamDown,
       // 已尝试但无完整音源（限流 / 未收录 / 仅截断片段）：标记 resolveFailed，
       // 前端据此渲染「暂无音源」并提供单首「重新解析」入口；待解析(pending)未确认，不标记。
-      resolveFailed: !pending,
-      reason: pending
+      // 上游整体故障时**一律不标记**：此时没解析出来与这首歌无关，标了就是误导。
+      resolveFailed: !pending && !upstreamDown,
+      resolveError: upstreamDown ? 'upstream' : undefined,
+      reason: upstreamDown
+        ? '音源服务暂时不可用（上游故障），曲目本身没问题，恢复后点「重试」'
+        : pending
         ? '待解析（点击播放 / 下载时再取音源）'
         : '上游音源暂时不可用（限流 / 未收录 / 仅截断片段），可点「重新解析」',
       fromPlatform,
@@ -765,10 +772,14 @@ function summarize(name, songs, totalRaw, prefix = '共') {
   const mp3Count = songs.filter((s) => s.format && !s.flac).length;
   const pendingCount = songs.filter((s) => s.pending).length;
   const noSrcCount = songs.filter((s) => !s.format && !s.pending).length;
+  const upstreamDown = songs.some((s) => s.resolveError === 'upstream');
+  const tail = upstreamDown
+    ? `· 音源服务暂时不可用，${songs.length - flacCount - mp3Count} 首待恢复后重试`
+    : `· 待解析 ${pendingCount} · 暂无音源 ${noSrcCount}`;
   return {
     name: name || '',
     cover: '',
-    subtitle: `${prefix} ${songs.length} 首 · FLAC ${flacCount} · MP3 ${mp3Count} · 待解析 ${pendingCount} · 暂无音源 ${noSrcCount}`,
+    subtitle: `${prefix} ${songs.length} 首 · FLAC ${flacCount} · MP3 ${mp3Count} ${tail}`,
     count: songs.length,
     resolvedCount: songs.filter((s) => s.resolved).length,
     flacCount,

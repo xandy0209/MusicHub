@@ -699,6 +699,22 @@ a { color: inherit; }
    可用宽度内自动居中，视觉上即「内容整体往左侧移动」。 */
 .app-main { transition: margin-right .28s ease; }
 .app-main--pushed { margin-right: var(--drawer-width); }
+
+/* 上游故障横幅：把「服务挂了」和「这首歌没版权」明确分开，避免整屏被误读为无音源 */
+.upstream-alert {
+  max-width: 1120px;
+  margin: var(--space-md) auto 0;
+  padding: var(--space-sm) var(--space-md);
+  border: 1px solid color-mix(in oklch, var(--color-accent-2) 45%, transparent);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in oklch, var(--color-accent-2) 10%, transparent);
+  color: var(--color-ink);
+  font-size: 0.86rem;
+  line-height: 1.5;
+  /* 与 .shell 一致的内缩，确保与下方内容左右对齐 */
+  width: calc(100% - var(--page-gutter) * 2);
+}
 /* 顶部 LOGO 外层与 .app-main 同步右推，抽屉打开时一起左移，保持对齐一致 */
 .app-top--pushed { margin-right: var(--drawer-width); }
 

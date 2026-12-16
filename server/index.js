@@ -7,7 +7,7 @@ import { existsSync, createWriteStream } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { promises as dnsPromises } from 'node:dns';
 import { adapters, adapterMap, listPlatforms } from './adapters/index.js';
-import { solaraAdapter, resolveFlac, probe as probeSolara, markSolaraUnreachable, isSolaraLikelyDown } from './adapters/solara.js';
+import { solaraAdapter, resolveFlac, probe as probeSolara, markSolaraUnreachable, isSolaraLikelyDown, isSolaraHardDown } from './adapters/solara.js';
 import { neteaseAdapter, probe as probeNetease, probeDetail as probeNeteaseDetail } from './adapters/netease.js';
 import { playlistImport, isPlaylistUrl, searchPlaylists, synthesizePlaylistUrl, getArtistSongs, getAlbumSongs } from './adapters/playlist-import.js';
 import { enqueuePrefetch, dropPrefetch, prefetchStats } from './prefetch.js';
@@ -340,10 +340,12 @@ app.get('/api/song/url', async (req, res) => {
       retries: 1,
     });
     if (!info || !info.url) {
-      // 区分「上游故障」与「这首歌确实没有音源」，前端可给出不同提示。
-      if (isSolaraLikelyDown()) {
+      // 区分「上游故障」与「这首歌确实没有音源」，前端据此给出不同提示：
+      // 上游挂了（连续快失败，如 Cloudflare 521）→ 503，绝不能报成「暂无音源」，
+      // 否则用户会以为整屏歌都没版权。
+      if (isSolaraLikelyDown() || isSolaraHardDown()) {
         return res.status(503).json({
-          error: '音源解析服务（Solara）暂时不稳定，请稍后重试',
+          error: '音源解析服务（Solara）暂时不可用，请稍后重试',
           code: 'UPSTREAM_UNAVAILABLE',
         });
       }
@@ -606,7 +608,13 @@ async function pipeMedia(req, res, asAttachment) {
   } catch {
     url = null;
   }
-  if (!url) return res.status(404).json({ error: '未获取到直链' });
+  if (!url) {
+    // 同样区分「上游故障」与「确实无源」，避免前端把整片播放失败当成没版权。
+    if (platform === 'netease' && (isSolaraLikelyDown() || isSolaraHardDown())) {
+      return res.status(503).json({ error: '音源解析服务暂时不可用', code: 'UPSTREAM_UNAVAILABLE' });
+    }
+    return res.status(404).json({ error: '未获取到直链' });
+  }
 
   try {
     // 支持 HTTP Range：浏览器拖动进度 / 断点续播会带 Range 头，透传给上游；

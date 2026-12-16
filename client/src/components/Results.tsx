@@ -23,6 +23,8 @@ interface ResultsProps {
   onOpenAlbum: (al: Album) => void;
   /** 正在解析音源的曲目 id（用于播放按钮转圈反馈） */
   resolvingId?: string | null;
+  /** 单首重试：无音源(404) 或上游故障(503) 时给出行内「重新解析 / 重试」入口 */
+  onRetrySong?: (s: Song) => void;
 }
 
 const TABS: { key: ResultTab; label: string }[] = [
@@ -37,7 +39,7 @@ export default function Results(props: ResultsProps) {
     results, loading, error, query, activeTab, onTabChange,
     playingId, downloadingIds, platformName,
     onPlaySong, onDownloadSong, onDownloadSongs, onOpenPlaylist, onOpenArtist, onOpenAlbum,
-    resolvingId,
+    resolvingId, onRetrySong,
   } = props;
 
   const counts = results
@@ -96,11 +98,9 @@ export default function Results(props: ResultsProps) {
             ))}
           </div>
 
-          {results.solaraDown && (
-            <div className="banner banner--warn">
-              FLAC 源（曲库跳板）暂不可达，已自动降级为网易云直连（MP3，320kbps）。歌曲可正常播放与下载，仅音质非无损。
-            </div>
-          )}
+          {/* 上游故障提示统一由 App 顶部的 .upstream-alert 承担：
+              这里原先的「已降级为网易云直连 MP3」文案已失效（该兜底早已移除，
+              游客态只会拿到 30s 试听片段），保留会误导用户以为还能听 MP3。 */}
 
           <TabBody
             tab={activeTab}
@@ -116,6 +116,7 @@ export default function Results(props: ResultsProps) {
             onOpenAlbum={onOpenAlbum}
             query={query}
             resolvingId={resolvingId}
+            onRetrySong={onRetrySong}
           />
         </>
       )}
@@ -126,7 +127,7 @@ export default function Results(props: ResultsProps) {
 function TabBody({
   tab, results, playingId, downloadingIds, platformName,
   onPlaySong, onDownloadSong, onDownloadSongs, onOpenPlaylist, onOpenArtist, onOpenAlbum, query,
-  resolvingId,
+  resolvingId, onRetrySong,
 }: {
   tab: ResultTab;
   results: SearchResults;
@@ -141,6 +142,7 @@ function TabBody({
   onOpenAlbum: (al: Album) => void;
   query: string;
   resolvingId?: string | null;
+  onRetrySong?: (s: Song) => void;
 }) {
   if (tab === 'song') {
     if (results.songs.length === 0) return <EmptyTab query={query} noun="单曲" degraded={results.degraded} reason={results.reason} />;
@@ -153,6 +155,7 @@ function TabBody({
         onDownloadSong={onDownloadSong}
         onDownloadSongs={onDownloadSongs}
         resolvingId={resolvingId}
+        onRetrySong={onRetrySong}
       />
     );
   }
@@ -247,7 +250,7 @@ function EmptyTab({ query, noun, degraded, reason }: { query: string; noun: stri
 
 // 搜索结果「单曲」列表：支持勾选 + 一键下载全部 / 下载选中。
 function SongList({
-  songs, playingId, downloadingIds, onPlaySong, onDownloadSong, onDownloadSongs, resolvingId,
+  songs, playingId, downloadingIds, onPlaySong, onDownloadSong, onDownloadSongs, resolvingId, onRetrySong,
 }: {
   songs: Song[];
   playingId: string | null;
@@ -256,6 +259,7 @@ function SongList({
   onDownloadSong: (s: Song) => void;
   onDownloadSongs: (songs: Song[]) => void;
   resolvingId?: string | null;
+  onRetrySong?: (s: Song) => void;
 }) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   // 可选 = 尚未确认无音源的曲目：未解析（点击时实时取直链）与已解析的都可勾选、可批量下载；
@@ -308,6 +312,7 @@ function SongList({
             onToggleSelect={() => toggleSelectOne(s.id)}
             onPlay={() => onPlaySong(s)}
             onDownload={() => onDownloadSong(s)}
+            onRetry={onRetrySong ? () => onRetrySong(s) : undefined}
           />
         ))}
       </div>

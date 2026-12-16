@@ -6,15 +6,26 @@ import type {
 
 const BASE = '/api';
 
+export interface ApiError extends Error {
+  status?: number;
+  code?: string;
+}
+
 async function get<T>(url: string): Promise<T> {
   const res = await fetch(url);
   if (!res.ok) {
     let msg = `请求失败（${res.status}）`;
+    let code: string | undefined;
     try {
       const body = await res.json();
       if (body?.error) msg = body.error;
+      if (body?.code) code = body.code;
     } catch { /* ignore */ }
-    throw new Error(msg);
+    // 保留状态码与业务 code：调用方据此区分「上游故障(503)」与「确实无音源(404)」。
+    const err = new Error(msg) as ApiError;
+    err.status = res.status;
+    err.code = code;
+    throw err;
   }
   return res.json() as Promise<T>;
 }

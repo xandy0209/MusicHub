@@ -38,6 +38,30 @@ let solaraFailStamp = 0;
 const SOLARA_FAIL_THRESHOLD = 5;   // 深探活判定时使用的阈值标记
 const SOLARA_DOWN_TTL = 15 * 1000; // 熔断后仅 15s 即自动重试，快速自愈
 
+// —— 「上游硬故障」识别（区别于「这首歌确实没音源」） ——
+// 必须分开的两个事实：
+//   · 200 但 url 为空  → 这首歌确实没有可播直链（版权/需登录），是真实结论；
+//   · HTTP 5xx / 网络不可达 / 非 JSON → 上游服务挂了，与这首歌无关。
+// 二者若都按「暂无音源」呈现，用户会以为整屏歌都没版权（2026-12-16 实测：
+// 上游 Cloudflare 521，20 首里 15 首被判「暂无音源」，实际一首都不该这么算）。
+// 判定用「快失败」而非单次失败：上游变慢时超时（10s+）不触发；
+// 只有 5s 内就 5xx/断连，才是真的挂了。达阈值即熔断，任一次成功立即清零。
+const HARD_FAIL_FAST_MS = 5000;
+// 阈值取 2：用户点击一次会带 retries:1（共 2 次尝试），两次都「快失败」即判定上游挂了。
+// 若取 3，则第一次点击仍会先误报一条「暂无音源」——正是要消除的那个错。
+// 误判代价可控：熔断仅 15s，到期自动半探活，任一次成功立即清零。
+const HARD_FAIL_THRESHOLD = 2;
+let hardFailCount = 0;
+function noteHardFailure() {
+  hardFailCount += 1;
+  // 已熔断期间继续失败 → 刷新时间戳，避免每 15s 反复去打一个明知挂掉的上游。
+  if (hardFailCount >= HARD_FAIL_THRESHOLD) solaraFailStamp = Date.now();
+}
+// 供接口层判断「本次失败该报 503 还是 404」。
+export function isSolaraHardDown() {
+  return hardFailCount >= HARD_FAIL_THRESHOLD;
+}
+
 // —— 直链短缓存 ——
 // Solara 返回的 URL 本身带时效（约 20~30 分钟），缓存 10 分钟足够安全。
 // 作用：① 同一首歌反复播放/下载不再重打慢接口；② 上游突然 503 时，
@@ -71,6 +95,7 @@ export function isSolaraLikelyDown() {
 function noteSolaraSuccess() {
   solaraFailCount = 0;
   solaraFailStamp = 0;
+  hardFailCount = 0;
 }
 function noteSolaraFailure() {
   // 只累计用于诊断，**不再自动打开全局熔断**。
@@ -107,6 +132,8 @@ async function solaraGet(params, timeoutMs = 6000) {
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const startedAt = Date.now();
+  const elapsed = () => Date.now() - startedAt;
   try {
     const r = await fetch(solaraUrl(params), {
       // 与 Solara 2.0 的代理保持一致：Meting UA，部分节点对浏览器 UA 更敏感。
@@ -116,6 +143,8 @@ async function solaraGet(params, timeoutMs = 6000) {
     const text = await r.text();
     if (!r.ok) {
       noteSolaraFailure();
+      // 5xx 且「快失败」= 上游真挂了（如 Cloudflare 521），不是这首歌没版权。
+      if (r.status >= 500 && elapsed() < HARD_FAIL_FAST_MS) noteHardFailure();
       if (cached && cacheAge < SEARCH_CACHE_STALE) return cached.data;
       return null;
     }
@@ -124,6 +153,7 @@ async function solaraGet(params, timeoutMs = 6000) {
       data = JSON.parse(text);
     } catch {
       noteSolaraFailure(); // 返回非 JSON（被拦截/上游崩）→ 记一次失败
+      if (elapsed() < HARD_FAIL_FAST_MS) noteHardFailure();
       if (cached && cacheAge < SEARCH_CACHE_STALE) return cached.data;
       return null;
     }
@@ -140,6 +170,9 @@ async function solaraGet(params, timeoutMs = 6000) {
     return data;
   } catch {
     noteSolaraFailure(); // 超时或网络错 → 记一次失败
+    // 断连/DNS/TLS 失败通常发生在 1~3s 内；而「自己超时」已耗尽 timeoutMs（>5s），
+    // 属于「上游慢」而非「上游挂」，不应触发熔断（否则整屏被误判无源）。
+    if (elapsed() < HARD_FAIL_FAST_MS) noteHardFailure();
     if (cached && cacheAge < SEARCH_CACHE_STALE) return cached.data;
     return null;
   } finally {

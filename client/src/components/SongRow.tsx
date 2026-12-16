@@ -42,6 +42,9 @@ export default function SongRow({
   // 未解析（format 为空但 resolveFailed 未标记）时按钮可用，点击后实时取完整 FLAC 直链。
   // 注意：MP3 是 FLAC 不可用时的降级结果，仍可正常播放/下载，不能按 flac===false 置灰。
   const unavailable = song.resolveFailed === true;
+  // 上游故障 ≠ 这首歌没音源：不禁用、不显示「暂无音源」，只提示可重试。
+  const upstreamDown = song.resolveError === 'upstream' && !song.format;
+  const showRetry = (unavailable || upstreamDown) && !!onRetry;
   return (
     <article className={`song-row${isPlaying ? ' song-row--playing' : ''}${unavailable ? ' song-row--unavailable' : ''}${selectable ? ' song-row--selectable' : ''}`}>
       {selectable && (
@@ -74,6 +77,8 @@ export default function SongRow({
           <span className="meta-chip meta-chip--muted">{formatSize(song.size)}</span>
           {song.format ? (
             <span className={song.flac ? 'badge badge--flac' : 'badge'}>{song.format}</span>
+          ) : upstreamDown ? (
+            <span className="badge badge--src" title="音源服务暂时故障，曲目本身没问题">服务重试</span>
           ) : song.resolveFailed ? (
             <span className="badge badge--muted">暂无音源</span>
           ) : (
@@ -86,14 +91,14 @@ export default function SongRow({
       </div>
 
       <div className="song-row__actions">
-        {unavailable && onRetry ? (
+        {showRetry ? (
           <button
             type="button"
             className="retry-btn"
             onClick={onRetry}
-            aria-label={`重新解析 ${song.title}`}
+            aria-label={`${upstreamDown ? '重试' : '重新解析'} ${song.title}`}
           >
-            重新解析
+            {upstreamDown ? '重试' : '重新解析'}
           </button>
         ) : (
           <>

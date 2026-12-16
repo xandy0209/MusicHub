@@ -19,6 +19,8 @@ export interface Song {
   flac?: boolean; // 是否为 FLAC 高质量
   fromPlatform?: string; // 发现来源平台（网易云 / 汽水等）
   resolveFailed?: boolean; // 按需解析尝试过且失败（无可用音源）
+  /** 解析失败的性质：no_source=确实没音源(404)；upstream=音源服务故障(503)，可稍后重试 */
+  resolveError?: 'no_source' | 'upstream';
   pending?: boolean; // 详情整体超时截断，尚未解析（点击播放 / 下载时再按需解析）
   reason?: string; // 未解析 / 无音源的原因说明
 }

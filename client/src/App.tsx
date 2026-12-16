@@ -3,6 +3,7 @@ import type { Platform, ResultTab, SearchResults, Song, Playlist, Artist, Album,
 import {
   fetchPlatforms, search, importPlaylist, fetchPlaylistDetail, fetchArtistSongs, fetchAlbumSongs, playUrl, downloadUrl, resolveSongUrl, saveSong, fetchSearchSources, prefetchSongs,
 } from './api';
+import type { ApiError } from './api';
 import Nav from './components/Nav';
 import Hero from './components/Hero';
 import Results from './components/Results';
@@ -60,6 +61,10 @@ export default function App() {
   // 正在解析音源的曲目 id：解析最长可达 20s+，必须给持续可见的反馈，
   // 否则用户会以为「点了播放没反应」。
   const [resolvingId, setResolvingId] = useState<string | null>(null);
+  // 音源服务（Solara）是否处于故障状态：503 时置真，任意一次解析成功即复位。
+  // 与「暂无音源」严格区分——上游挂了不代表这些歌没版权，不能置灰禁用、也不能永久标记。
+  const [upstreamDown, setUpstreamDown] = useState(false);
+  const upstreamToastAt = useRef(0);
   const audioRef = useRef<HTMLAudioElement>(null);
   // 断点续播：待定位的起始秒数（仅续播时设置，loadedmetadata 后 seek 再播）
   const pendingSeekRef = useRef<number | null>(null);
@@ -107,6 +112,28 @@ export default function App() {
 
   function dismissToast(id: number) {
     setToasts((t) => t.filter((x) => x.id !== id));
+  }
+
+  // 上游恢复（任一解析成功）后：撤掉横幅，并把之前被标成 upstream 的行复位成「点击解析」。
+  // 否则上游明明好了，界面上仍留着一批「服务重试」，看起来像还没恢复。
+  function clearUpstreamMarks() {
+    setUpstreamDown(false);
+    const strip = (list: Song[]) =>
+      list.map((x) => (x.resolveError === 'upstream' ? { ...x, resolveError: undefined } : x));
+    setResults((r) => (r ? { ...r, songs: strip(r.songs) } : r));
+    setDrawerTabs((tabs) =>
+      tabs.map((t) =>
+        t.detail ? { ...t, detail: { ...t.detail, songs: strip(t.detail.songs) } } : t
+      )
+    );
+  }
+
+  // 上游故障提示：整屏解析都会失败，逐首弹窗毫无意义，故 20s 内只提示一次。
+  function noteUpstreamFailure() {
+    const now = Date.now();
+    if (now - upstreamToastAt.current < 20000) return;
+    upstreamToastAt.current = now;
+    pushToast('音源解析服务暂时不可用（上游故障），歌本身没问题，稍后点「重试」即可', 'error', 7000);
   }
 
   // 前端粗判：是否为歌单分享地址（后端会做精确的平台识别与解析）。
@@ -291,11 +318,25 @@ export default function App() {
         br: info.br,
         flac: info.format === 'FLAC',
         fromPlatform: song.platform || 'netease',
+        resolveError: undefined,
       };
       mergeSongResolution(updated);
+      if (upstreamDown) clearUpstreamMarks(); // 任一成功即认定上游已恢复，顺手复位标记
       return updated;
-    } catch {
-      const failed: Song = { ...song, resolveFailed: true };
+    } catch (e) {
+      // 关键区分：上游服务故障（503）不代表这首歌没有音源。
+      // 若也标成「暂无音源」，整屏会看起来像「全歌库都没版权」，且上游恢复后仍永久置灰。
+      const status = (e as ApiError)?.status;
+      const code = (e as ApiError)?.code;
+      const upstream = status === 503 || code === 'UPSTREAM_UNAVAILABLE';
+      if (upstream) {
+        setUpstreamDown(true);
+        noteUpstreamFailure();
+        const failed: Song = { ...song, resolveError: 'upstream' };
+        mergeSongResolution(failed);
+        return failed;
+      }
+      const failed: Song = { ...song, resolveFailed: true, resolveError: 'no_source' };
       mergeSongResolution(failed);
       return failed;
     }
@@ -303,7 +344,7 @@ export default function App() {
 
   // 单首「重新解析」：清除该曲的失败标记后重新取链（Solara 上游时变，重试常能拿到完整直链）。
   async function retrySong(song: Song): Promise<void> {
-    await resolveSong({ ...song, resolveFailed: false });
+    await resolveSong({ ...song, resolveFailed: false, resolveError: undefined });
   }
 
   // —— 直链预热 ——
@@ -312,6 +353,8 @@ export default function App() {
   // 为什么不预热整屏：直链只活 20~30 分钟，预热太多到用户点开时早已过期，纯属白烧上游。
   const PREFETCH_LIMIT = 10;
   function warmUpSongs(songs: Song[]) {
+    // 上游已知故障时不再投递预热：只会白等、白占队列，且后端也会自己暂停。
+    if (upstreamDown) return;
     const items = songs
       .filter((s) => !s.format && !s.resolveFailed) // 已解析/已确认无源的都不必预热
       .slice(0, PREFETCH_LIMIT)
@@ -366,6 +409,9 @@ export default function App() {
         pushToast('该曲目无可用音源（可能无版权或上游繁忙），可稍后点「重试」', 'error');
         return;
       }
+      // 上游故障：曲目本身没问题，只是此刻取不到文件。已在 resolveSong 里提示过，这里直接中止，
+      // 不要把空直链塞给 <audio>（否则还会再叠一条「音频加载失败」）。
+      if (s.resolveError === 'upstream') return;
     }
     if (currentSong && currentSong.id === s.id) {
       if (audio.paused) audio.play().catch(() => {});
@@ -450,6 +496,8 @@ export default function App() {
         pushToast('该曲目无可用音源（可能无版权或上游繁忙），可稍后点「重试」', 'error');
         return;
       }
+      // 上游故障：已在 resolveSong 内提示，直接中止，别再叠一条「无可用音源」误导用户。
+      if (s.resolveError === 'upstream') return;
     }
     if (!s.format) {
       pushToast('该曲目无可用音源', 'error');
@@ -481,7 +529,14 @@ export default function App() {
   // 串行错峰（每 250ms 一首）触发，避免瞬时打爆上游音源、也缓解浏览器批量拦截。
   async function handleDownloadSongs(songs: Song[]) {
     let list = songs;
-    const toResolve = songs.filter((s) => !s.format && !s.resolveFailed);
+    // 上游已知故障时不再白跑一轮批量解析（只会被限流、把整批拖到 90s 超时）。
+    if (upstreamDown) {
+      pushToast('音源解析服务暂时不可用，无法批量解析；已解析过的曲目仍可直接下载', 'error', 6000);
+      const ready = songs.filter((s) => !!s.format);
+      if (!ready.length) return;
+      list = ready;
+    }
+    const toResolve = list.filter((s) => !s.format && !s.resolveFailed);
     if (toResolve.length) {
       pushToast(`正在解析 ${toResolve.length} 首音源…`);
       // 下载场景给足预算（90s + 20 并发）：单首上限 6s，20 并发可覆盖整张歌单，
@@ -643,6 +698,11 @@ export default function App() {
       <Nav drawerOpen={drawerOpen} />
 
       <main className={drawerOpen ? 'app-main app-main--pushed' : 'app-main'}>
+        {upstreamDown ? (
+          <div className="upstream-alert" role="status">
+            音源解析服务（Solara）暂时不可用，歌都在曲库里、只是暂时取不到文件。恢复后点任意曲目的「重试」即可。
+          </div>
+        ) : null}
         <Hero
           query={query}
           onQueryChange={setQuery}
@@ -670,6 +730,7 @@ export default function App() {
           onOpenArtist={handleOpenArtist}
           onOpenAlbum={handleOpenAlbum}
           resolvingId={resolvingId}
+          onRetrySong={retrySong}
         />
 
         <Footer />
