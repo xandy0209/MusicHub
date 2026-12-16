@@ -85,6 +85,45 @@ npm --prefix client run dev     # 前端
 2. 在 `server/adapters/index.js` 的 `adapters` 数组里引入并注册。
 3. 前端 `platformName` 映射与结果渲染已按统一 schema 工作，无需改动。
 
+## 音源配置（可配置、热生效）
+
+免费音源（Solara 无损跳板、320K MP3 备用源）会挂、会换域名、会改字段，所以不在代码里写死：
+全部来自 `config/sources.json`（也可用环境变量 `SOURCES_CONFIG` 指向别处）。
+
+- **改文件即生效**：服务每次取配置都会检查文件 mtime，改完不用重启。
+- **网页里也能改**：设置面板 →「音源配置」可直接编辑 JSON，点「保存并生效」（Docker 部署时把 `./config` 挂到 `/app/config`，重建容器不丢）。
+- **配错不炸**：JSON 非法 / 字段不合法时沿用上一次有效配置，并在设置面板里提示错误原因。
+
+配置结构：
+
+```json
+{
+  "solara": { "enabled": true, "base": "https://music-api.gdstudio.xyz/api.php" },
+  "mp3": {
+    "enabled": true,
+    "timeoutMs": 8000,
+    "providers": [
+      {
+        "id": "metings",
+        "name": "metings.qjqq.cn · Song_V1",
+        "enabled": true,
+        "method": "POST",
+        "url": "https://metings.qjqq.cn/Song_V1",
+        "bodyType": "form",
+        "level": "exhigh",
+        "body": { "url": "{id}", "level": "{level}", "type": "json" },
+        "urlField": "data.url"
+      }
+    ]
+  }
+}
+```
+
+- `mp3.providers` **按顺序依次尝试**，前一个取不到（miss / 挂掉）自动落到下一个；每个源各自熔断，互不连累。
+- `url` / `body` 里可用占位符：`{id}`（歌曲 id）、`{level}`（`level` 字段的值）、`{type}`（固定 `json`）。
+- `method` 支持 `GET` / `POST`；`bodyType` 支持 `form`（默认） / `json`；`urlField` 是响应里直链的路径（如 `data.url`）。
+- 首页右上角「设置 → 音质」可选「无损优先（FLAC）」（Solara 优先，失败自动降级 MP3）或「标准音质（320K MP3）」（走 `mp3.providers`，约 1 秒出链）。
+
 ## 说明
 
 - 音频版权归各权利人所有，本项目仅供个人学习与非商业用途。

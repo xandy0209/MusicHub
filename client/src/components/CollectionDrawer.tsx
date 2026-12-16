@@ -145,7 +145,7 @@ export default function CollectionDrawer({
   const pendingCount = detail?.pendingCount ?? songs.filter((s) => s.pending).length;
   // 上游故障导致的「没取到文件」单独计数：它既不是「暂无音源」也不是正常的「待解析」。
   const upstreamCount = songs.filter((s) => !s.format && s.resolveError === 'upstream').length;
-  const noSource = Math.max(0, total - flacCount - mp3Count - pendingCount);
+  const noSource = Math.max(0, total - flacCount - mp3Count - pendingCount - upstreamCount);
   const incomplete = !!detail && songs.length > 0 && (flacCount < total || pendingCount > 0);
   const error = active?.error;
 
@@ -249,11 +249,12 @@ export default function CollectionDrawer({
               <div className="drawer__note">
                 <span className="drawer__note-text">
                   {upstreamCount > 0
-                    ? `共 ${total} 首：FLAC ${flacCount} 首${mp3Count > 0 ? ` · MP3 ${mp3Count} 首` : ''}，`
+                    ? `共 ${total} 首：${flacCount > 0 ? `FLAC ${flacCount} 首` : ''}${flacCount > 0 && mp3Count > 0 ? ' · ' : ''}${mp3Count > 0 ? `MP3 ${mp3Count} 首` : ''}，`
                       + `其余 ${upstreamCount} 首因「音源服务暂时不可用」未取到文件（曲目本身没问题，恢复后点「重试」）。`
                     : <>
-                        共 {total} 首：FLAC {flacCount} 首
-                        {mp3Count > 0 ? ` · MP3 ${mp3Count} 首` : ''}
+                        共 {total} 首：
+                        {flacCount > 0 || mp3Count === 0 ? `FLAC ${flacCount} 首` : ''}
+                        {mp3Count > 0 ? `${flacCount > 0 ? ' · ' : ''}MP3 ${mp3Count} 首` : ''}
                         {pendingCount > 0 ? ` · 待解析 ${pendingCount} 首（点击播放 / 下载时自动解析）` : ''}
                         {noSource > 0 ? ` · 暂无音源 ${noSource} 首（音源限流或曲库未收录）` : ''}。
                       </>}

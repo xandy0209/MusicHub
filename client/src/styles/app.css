@@ -1223,3 +1223,20 @@ a { color: inherit; }
   }
   .skeleton { animation: none; }
 }
+
+/* —— 音源配置 JSON 编辑框 —— */
+.set-textarea {
+  width: 100%;
+  min-height: 180px;
+  padding: 0.6rem 0.7rem;
+  border-radius: 8px;
+  border: var(--rule-hair) solid var(--color-rule-2);
+  background: var(--color-paper-2);
+  color: var(--color-ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  resize: vertical;
+  box-sizing: border-box;
+}
+.set-textarea:focus { outline: 2px solid var(--color-accent-2, var(--color-rule-2)); outline-offset: 2px; }

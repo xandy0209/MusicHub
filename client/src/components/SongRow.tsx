@@ -76,7 +76,16 @@ export default function SongRow({
           <span className="meta-chip">{formatDuration(song.duration)}</span>
           <span className="meta-chip meta-chip--muted">{formatSize(song.size)}</span>
           {song.format ? (
-            <span className={song.flac ? 'badge badge--flac' : 'badge'}>{song.format}</span>
+            <>
+              <span className={song.flac ? 'badge badge--flac' : 'badge'}>
+                {song.flac ? 'FLAC' : song.br ? `MP3 ${song.br}K` : song.format}
+              </span>
+              {song.degraded ? (
+                <span className="badge badge--src" title="无损音源暂不可用，已自动改用 320K 标准音质">
+                  降级
+                </span>
+              ) : null}
+            </>
           ) : upstreamDown ? (
             <span className="badge badge--src" title="音源服务暂时故障，曲目本身没问题">服务重试</span>
           ) : song.resolveFailed ? (

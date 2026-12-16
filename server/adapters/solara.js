@@ -16,10 +16,21 @@
 // 独有曲目尽力回查 netease id，使其播放/下载也能命中完整直链。
 
 import { neteaseAdapter } from './netease.js';
+import { mp3Resolve } from './mp3.js';
+import { getSourcesConfig } from '../sources-config.js';
 
-// 对齐 Solara 2.0：接口基址可通过环境变量指向自建/反代节点（其 /proxy 同样接受
-// ?types=... 参数），默认仍用公共 GD 音乐台。
-const SOLARA_BASE = process.env.SOLARA_API_BASE || 'https://music-api.gdstudio.xyz/api.php';
+// 对齐 Solara 2.0：接口基址可配置（环境变量 SOLARA_API_BASE / config/sources.json 的 solara.base），
+// 可指向自建/反代节点（其 /proxy 同样接受 ?types=... 参数），默认仍用公共 GD 音乐台。
+// 每次取用时读取配置：改配置文件即热生效，不用重启。
+export function solaraBase() {
+  const cfg = getSourcesConfig();
+  const fromCfg = (cfg && cfg.solara && cfg.solara.base) || '';
+  return (process.env.SOLARA_API_BASE || fromCfg || 'https://music-api.gdstudio.xyz/api.php').replace(/\/+$/, '');
+}
+export function solaraEnabled() {
+  const cfg = getSourcesConfig();
+  return !(cfg && cfg.solara && cfg.solara.enabled === false);
+}
 
 // —— Solara 跳板可用性缓存（熔断） ──────────────────────────────────────
 // 该跳板是第三方公共服务，稳定性不可控（偶发超时 / 被墙 / 限流）。跳板不可用时
@@ -115,7 +126,7 @@ export function markSolaraUnreachable() {
 // 注：Solara 上游限流时，重试只会把「单次阻塞」翻倍放大（最坏 15s×2=30s/请求），
 // 对可用性毫无帮助。故改为「单次短超时、不重试」，快速失败交由上层降级/兜底。
 function solaraUrl(params) {
-  const u = new URL(SOLARA_BASE);
+  const u = new URL(solaraBase());
   for (const [k, v] of Object.entries(params)) {
     if (v != null && v !== '') u.searchParams.set(k, String(v));
   }
@@ -399,7 +410,7 @@ export async function resolveFlac(songs, limit = 40) {
 // 名称匹配采用【分级相似度】而非全等：先对曲库候选做核心歌名匹配
 // （去掉 (Live)/(伴奏) 等版本后缀），从而让「如果你是我的传说(Live)」也能命中
 // 「如果你是我的传说」。歌手需同时命中，避免同名错配。
-export async function resolveByName(name, artist) {
+export async function resolveByName(name, artist, pref = 'flac') {
   const qn = norm(name);
   const qc = coreTitle(name); // 去版本后缀的核心歌名
   const qa = String(artist || '').split('/').map(norm).filter(Boolean);
@@ -455,7 +466,14 @@ export async function resolveByName(name, artist) {
     if (bestScore === 3) break; // 已是精确匹配，无需继续
   }
   if (!best) return null;
-  const info = await songUrl(String(best.id), 'netease', 15000);
+  // 按音质偏好取链：mp3 优先时走 320K 备用源（约 1 秒），否则走 Solara（FLAC，慢）。
+  let info;
+  if (String(pref).toLowerCase() === 'mp3') {
+    const r = await mp3Resolve(String(best.id), { timeoutMs: 8000 });
+    info = r.status === 'ok' ? r.info : null;
+  } else {
+    info = await songUrl(String(best.id), 'netease', 15000);
+  }
   if (!info || !info.url) return null;
   return {
     id: String(best.id),
@@ -463,6 +481,7 @@ export async function resolveByName(name, artist) {
     format: info.format || 'MP3',
     br: info.br,
     flac: info.format === 'FLAC',
+    provider: info.provider,
   };
 }
 

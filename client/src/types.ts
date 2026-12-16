@@ -4,6 +4,9 @@ export interface Platform {
   connected: boolean;
 }
 
+// 音质偏好：flac = 无损优先（FLAC，慢）；mp3 = 标准音质优先（320K MP3，约 1 秒出链）。
+export type QualityPref = 'flac' | 'mp3';
+
 export interface Song {
   id: string;
   platform: string;
@@ -18,6 +21,10 @@ export interface Song {
   src?: string; // 原始音源（Solara 跳板用，用于取直链）
   flac?: boolean; // 是否为 FLAC 高质量
   fromPlatform?: string; // 发现来源平台（网易云 / 汽水等）
+  /** 实际出链的音源：solara=无损跳板；mp3=320K 备用源 */
+  provider?: string;
+  /** 用户选了「无损优先」但无损不可用、自动降级成了 MP3 */
+  degraded?: boolean;
   resolveFailed?: boolean; // 按需解析尝试过且失败（无可用音源）
   /** 解析失败的性质：no_source=确实没音源(404)；upstream=音源服务故障(503)，可稍后重试 */
   resolveError?: 'no_source' | 'upstream';

@@ -1,0 +1,28 @@
+{
+  "solara": {
+    "enabled": true,
+    "base": "https://music-api.gdstudio.xyz/api.php"
+  },
+  "mp3": {
+    "enabled": true,
+    "timeoutMs": 8000,
+    "providers": [
+      {
+        "id": "metings",
+        "name": "metings.qjqq.cn · Song_V1",
+        "enabled": true,
+        "method": "POST",
+        "url": "https://metings.qjqq.cn/Song_V1",
+        "bodyType": "form",
+        "level": "exhigh",
+        "body": {
+          "url": "{id}",
+          "level": "{level}",
+          "type": "json"
+        },
+        "headers": {},
+        "urlField": "data.url"
+      }
+    ]
+  }
+}

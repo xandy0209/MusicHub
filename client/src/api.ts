@@ -2,6 +2,7 @@ import type {
   Platform,
   SearchResults,
   CollectionDetail,
+  QualityPref,
 } from './types';
 
 const BASE = '/api';
@@ -54,21 +55,24 @@ export function fetchSearchSources(): Promise<SearchSource[]> {
 
 export function fetchPlaylistDetail(
   platform: string,
-  id: string
+  id: string,
+  pref?: QualityPref
 ): Promise<CollectionDetail> {
-  return get<CollectionDetail>(
-    `${BASE}/playlist/detail?platform=${encodeURIComponent(platform)}&id=${encodeURIComponent(id)}`
-  );
+  const p = new URLSearchParams({ platform, id });
+  if (pref) p.set('pref', pref);
+  return get<CollectionDetail>(`${BASE}/playlist/detail?${p.toString()}`);
 }
 
 // 歌手详情：返回该歌手的曲目（统一解析为 FLAC 后展示）。
 export function fetchArtistSongs(
   platform: string,
   id: string,
-  name = ''
+  name = '',
+  pref?: QualityPref
 ): Promise<CollectionDetail> {
   const params = new URLSearchParams({ platform, id });
   if (name) params.set('name', name);
+  if (pref) params.set('pref', pref);
   return get<CollectionDetail>(`${BASE}/artist/detail?${params.toString()}`);
 }
 
@@ -76,22 +80,27 @@ export function fetchArtistSongs(
 export function fetchAlbumSongs(
   platform: string,
   id: string,
-  name = ''
+  name = '',
+  pref?: QualityPref
 ): Promise<CollectionDetail> {
   const params = new URLSearchParams({ platform, id });
   if (name) params.set('name', name);
+  if (pref) params.set('pref', pref);
   return get<CollectionDetail>(`${BASE}/album/detail?${params.toString()}`);
 }
 
 // 歌单分享地址导入：识别平台 → 解析曲目 → 统一解析 FLAC。
-export function importPlaylist(url: string): Promise<CollectionDetail> {
-  return get<CollectionDetail>(`${BASE}/playlist/import?url=${encodeURIComponent(url)}`);
+export function importPlaylist(url: string, pref?: QualityPref): Promise<CollectionDetail> {
+  const p = new URLSearchParams({ url });
+  if (pref) p.set('pref', pref);
+  return get<CollectionDetail>(`${BASE}/playlist/import?${p.toString()}`);
 }
 
 // 播放：直接返回可流式播放的地址（后端代理）。
-export function playUrl(platform: string, id: string, src?: string): string {
+export function playUrl(platform: string, id: string, src?: string, pref?: QualityPref): string {
   const p = new URLSearchParams({ platform, id });
   if (src) p.set('src', src);
+  if (pref) p.set('pref', pref);
   return `${BASE}/play?${p.toString()}`;
 }
 
@@ -116,12 +125,21 @@ export interface SongUrlInfo {
   size: number | null;
   br: number | null;
   format: string | null;
+  provider?: string;
+  degraded?: boolean;
 }
-export function resolveSongUrl(id: string, src = 'netease', duration: number | null = null): Promise<SongUrlInfo> {
+export function resolveSongUrl(
+  id: string,
+  src = 'netease',
+  duration: number | null = null,
+  pref?: QualityPref
+): Promise<SongUrlInfo> {
   const p = new URLSearchParams({ platform: 'solara', id: String(id) });
   p.set('src', src);
   // dur：曲目真实时长（秒），用于后端短片段识别；不传则由后端按无时长处理。
   if (duration) p.set('dur', String(Math.round(duration)));
+  // pref：flac=无损优先 / mp3=标准音质优先（320K，约 1 秒出链）
+  if (pref) p.set('pref', pref);
   return get<SongUrlInfo>(`${BASE}/song/url?${p.toString()}`);
 }
 
@@ -133,13 +151,14 @@ export interface PrefetchItem {
   src?: string;
   duration?: number | null;
 }
-export async function prefetchSongs(items: PrefetchItem[], reset = false): Promise<void> {
+export async function prefetchSongs(items: PrefetchItem[], reset = false, pref?: QualityPref): Promise<void> {
   if (!items.length) return;
   try {
     await fetch(`${BASE}/prefetch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items, reset }),
+      // pref 必须与用户随后点击用的音质档一致，否则缓存键对不上（预热白做）。
+      body: JSON.stringify({ items, reset, pref }),
     });
   } catch {
     /* 预热属于优化，失败无需打扰用户 */
@@ -147,16 +166,18 @@ export async function prefetchSongs(items: PrefetchItem[], reset = false): Promi
 }
 
 // 下载：返回带附件头的代理地址，交给浏览器保存。
-export function downloadUrl(platform: string, id: string, title: string, src?: string): string {
+export function downloadUrl(platform: string, id: string, title: string, src?: string, pref?: QualityPref): string {
   const p = new URLSearchParams({ platform, id, title });
   if (src) p.set('src', src);
+  if (pref) p.set('pref', pref);
   return `${BASE}/download?${p.toString()}`;
 }
 
 // 保存到 NAS：返回服务端落盘代理地址（仅当后端挂载了目录时有效）。
-export function saveUrl(platform: string, id: string, title: string, artist: string, src?: string): string {
+export function saveUrl(platform: string, id: string, title: string, artist: string, src?: string, pref?: QualityPref): string {
   const p = new URLSearchParams({ platform, id, title, artist });
   if (src) p.set('src', src);
+  if (pref) p.set('pref', pref);
   return `${BASE}/save?${p.toString()}`;
 }
 
@@ -172,10 +193,11 @@ export async function saveSong(
   id: string,
   title: string,
   artist: string,
-  src?: string
+  src?: string,
+  pref?: QualityPref
 ): Promise<SaveResult> {
   try {
-    const res = await fetch(saveUrl(platform, id, title, artist, src));
+    const res = await fetch(saveUrl(platform, id, title, artist, src, pref));
     if (!res.ok) {
       let msg = `保存失败（${res.status}）`;
       try {
@@ -227,6 +249,46 @@ export interface DeepHealth {
 // 用于定位「搜不到歌」究竟是容器网络、DNS 还是上游风控导致。
 export function deepHealth(): Promise<DeepHealth> {
   return get<DeepHealth>(`${BASE}/health?deep=1`);
+}
+
+// —— 音源配置（可配置、热生效）——
+export interface SourceProviderStatus {
+  id: string;
+  name: string;
+  url: string;
+  method?: string;
+  enabled: boolean;
+  down: boolean;
+  failCount?: number;
+}
+export interface SourcesConfigState {
+  path: string;
+  exists?: boolean;
+  error?: string | null;
+  usingDefaults?: boolean;
+  writable?: boolean;
+  config: Record<string, unknown>;
+  status?: {
+    solara?: { enabled: boolean; base: string; likelyDown: boolean };
+    mp3?: { enabled: boolean; timeoutMs?: number; providers: SourceProviderStatus[] };
+  };
+}
+export function fetchSourcesConfig(): Promise<SourcesConfigState> {
+  return get<SourcesConfigState>(`${BASE}/sources/config`);
+}
+// 保存音源配置：后端校验通过后写入配置文件并立即生效；不合法会返回 400 + 中文原因。
+export async function saveSourcesConfig(config: unknown): Promise<SourcesConfigState> {
+  const res = await fetch(`${BASE}/sources/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ config }),
+  });
+  let body: (SourcesConfigState & { error?: string }) | null = null;
+  try {
+    body = await res.json();
+  } catch { /* ignore */ }
+  if (!res.ok) throw new Error(body?.error || `保存失败（${res.status}）`);
+  return body as SourcesConfigState;
 }
 
 // 工具：毫秒 → m:ss

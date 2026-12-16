@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { Platform } from '../types';
-import { deepHealth, type DeepHealth } from '../api';
+import type { Platform, QualityPref } from '../types';
+import { deepHealth, fetchSourcesConfig, saveSourcesConfig, type DeepHealth, type SourcesConfigState } from '../api';
 import { CloseIcon, TrashIcon } from './Icons';
 
 interface SettingsDrawerProps {
@@ -15,6 +15,8 @@ interface SettingsDrawerProps {
   onClearHistory: () => void;
   downloadMode: 'nas' | 'local';
   onDownloadModeChange: (m: 'nas' | 'local') => void;
+  qualityPref: QualityPref;
+  onQualityPrefChange: (p: QualityPref) => void;
 }
 
 const LIMIT_OPTIONS = [30, 60, 100, 200];
@@ -31,6 +33,8 @@ export default function SettingsDrawer({
   onClearHistory,
   downloadMode,
   onDownloadModeChange,
+  qualityPref,
+  onQualityPrefChange,
 }: SettingsDrawerProps) {
   useEffect(() => {
     if (!open) return;
@@ -43,6 +47,54 @@ export default function SettingsDrawer({
   const [diag, setDiag] = useState<DeepHealth | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagError, setDiagError] = useState('');
+
+  // —— 音源配置：读取 / 编辑 / 保存（后端热生效，不用重启）——
+  const [srcState, setSrcState] = useState<SourcesConfigState | null>(null);
+  const [srcText, setSrcText] = useState('');
+  const [srcMsg, setSrcMsg] = useState('');
+  const [srcBusy, setSrcBusy] = useState(false);
+
+  async function loadSources() {
+    setSrcBusy(true);
+    setSrcMsg('');
+    try {
+      const st = await fetchSourcesConfig();
+      setSrcState(st);
+      setSrcText(JSON.stringify(st.config, null, 2));
+    } catch (e) {
+      setSrcMsg(`读取音源配置失败：${e instanceof Error ? e.message : '未知错误'}`);
+    } finally {
+      setSrcBusy(false);
+    }
+  }
+
+  async function handleSaveSources() {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(srcText);
+    } catch (e) {
+      setSrcMsg(`JSON 格式错误：${e instanceof Error ? e.message : ''}`);
+      return;
+    }
+    setSrcBusy(true);
+    setSrcMsg('');
+    try {
+      const st = await saveSourcesConfig(parsed);
+      setSrcState(st);
+      setSrcText(JSON.stringify(st.config, null, 2));
+      setSrcMsg('已保存并立即生效（若正在预热/解析，新请求会按新配置走）。');
+    } catch (e) {
+      setSrcMsg(`保存失败：${e instanceof Error ? e.message : '未知错误'}`);
+    } finally {
+      setSrcBusy(false);
+    }
+  }
+
+  // 设置面板打开时自动拉一次当前音源配置与状态。
+  useEffect(() => {
+    if (!open) return;
+    void loadSources();
+  }, [open]);
 
   async function runDiag() {
     setDiagLoading(true);
@@ -139,6 +191,27 @@ export default function SettingsDrawer({
           </section>
 
           <section className="set-group">
+            <h3 className="set-group__title">音质</h3>
+            <div className="set-row">
+              <div className="set-row__text">
+                <span className="set-row__label">解析优先级</span>
+                <span className="set-row__hint">无损优先：走 Solara 取 FLAC（无损不可用时会自动降级为 320K MP3）；标准音质：直接走 320K MP3 源，约 1 秒出链，不等待无损。切换后对新解析的曲目生效。</span>
+              </div>
+              <div className="set-row__control">
+                <select
+                  className="set-select"
+                  value={qualityPref}
+                  onChange={(e) => onQualityPrefChange(e.target.value === 'mp3' ? 'mp3' : 'flac')}
+                  aria-label="解析音质优先级"
+                >
+                  <option value="flac">无损优先（FLAC）</option>
+                  <option value="mp3">标准音质（320K MP3）</option>
+                </select>
+              </div>
+            </div>
+          </section>
+
+          <section className="set-group">
             <h3 className="set-group__title">下载</h3>
             <div className="set-row">
               <div className="set-row__text">
@@ -198,11 +271,70 @@ export default function SettingsDrawer({
           </section>
 
           <section className="set-group">
+            <h3 className="set-group__title">音源配置</h3>
+            <div className="set-row set-row--stack">
+              <div className="set-row__text">
+                <span className="set-row__label">可配置音源（热生效）</span>
+                <span className="set-row__hint">
+                  免费音源会换域名 / 改字段，这里直接改成新地址即可，不用改代码、不用重启。
+                  配置文件：{srcState?.path || 'config/sources.json'}
+                  {srcState?.writable === false ? '（当前容器内不可写，请改为挂载该文件后编辑）' : ''}
+                </span>
+              </div>
+              {srcState?.status && (
+                <ul className="set-list">
+                  <li className="set-list__item">
+                    <span>Solara 无损跳板</span>
+                    <span className={`set-dot${srcState.status.solara?.enabled && !srcState.status.solara?.likelyDown ? ' set-dot--ok' : ''}`}>
+                      {srcState.status.solara?.enabled === false
+                        ? '已禁用'
+                        : srcState.status.solara?.likelyDown
+                        ? '暂时不可用'
+                        : '已启用'}
+                    </span>
+                  </li>
+                  {(srcState.status.mp3?.providers || []).map((p) => (
+                    <li className="set-list__item" key={p.id}>
+                      <span>MP3 源 · {p.name || p.id}</span>
+                      <span className={`set-dot${p.enabled && !p.down ? ' set-dot--ok' : ''}`}>
+                        {p.enabled === false ? '已禁用' : p.down ? '暂时不可用' : '已启用'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {srcState?.error && <p className="set-diag set-diag--bad">配置文件解析失败，当前沿用上一次有效配置：{srcState.error}</p>}
+              <textarea
+                className="set-textarea"
+                value={srcText}
+                onChange={(e) => setSrcText(e.target.value)}
+                rows={12}
+                spellCheck={false}
+                aria-label="音源配置 JSON"
+              />
+              <div className="set-row__control">
+                <button type="button" className="set-btn" onClick={loadSources} disabled={srcBusy}>
+                  重新读取
+                </button>
+                <button
+                  type="button"
+                  className="set-btn set-btn--primary"
+                  onClick={handleSaveSources}
+                  disabled={srcBusy || !srcText.trim() || srcState?.writable === false}
+                >
+                  {srcBusy ? '处理中…' : '保存并生效'}
+                </button>
+              </div>
+              {srcMsg && <p className={`set-diag${srcMsg.startsWith('已保存') ? ' set-diag--ok' : ' set-diag--bad'}`}>{srcMsg}</p>}
+            </div>
+          </section>
+
+          <section className="set-group">
             <h3 className="set-group__title">音源接入</h3>
             <div className="set-row set-row--stack">
               <div className="set-row__text">
                 <span className="set-row__label">已接入平台</span>
-                <span className="set-row__hint">单曲统一由 Solara 解析为 FLAC，歌单/歌手/专辑取自网易云。</span>
+                <span className="set-row__hint">单曲经统一取链层按音质偏好解析（Solara FLAC / 320K MP3 备用源，均可配置），歌单/歌手/专辑取自网易云。</span>
               </div>
               <ul className="set-list">
                 {platforms.length === 0 && <li className="set-list__item">正在获取…</li>}

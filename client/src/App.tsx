@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Platform, ResultTab, SearchResults, Song, Playlist, Artist, Album, CollectionDetail, DrawerTab, CollectionKind } from './types';
+import type { Platform, ResultTab, SearchResults, Song, Playlist, Artist, Album, CollectionDetail, DrawerTab, CollectionKind, QualityPref } from './types';
 import {
   fetchPlatforms, search, importPlaylist, fetchPlaylistDetail, fetchArtistSongs, fetchAlbumSongs, playUrl, downloadUrl, resolveSongUrl, saveSong, fetchSearchSources, prefetchSongs,
 } from './api';
@@ -35,6 +35,9 @@ export default function App() {
   const [selectedSources, setSelectedSources] = usePersistentState<string[]>('resonate.searchSources', []);
   // 下载方式：nas = 服务端落盘到挂载目录（部署在 NAS 时文件直接进 NAS）；local = 浏览器本机下载。
   const [downloadMode, setDownloadMode] = usePersistentState<'nas' | 'local'>('resonate.downloadMode', 'nas');
+  // 音质偏好：flac = 无损优先（FLAC，慢，10s+）；mp3 = 标准音质优先（320K MP3，约 1 秒出链）。
+  // 持久化到本机，切换后对新解析的曲目生效（已解析的保持原样，避免无谓重取）。
+  const [qualityPref, setQualityPref] = usePersistentState<QualityPref>('resonate.qualityPref', 'flac');
 
   const [currentSong, setCurrentSong] = useState<Song | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -247,7 +250,7 @@ export default function App() {
 
   function handleOpenPlaylist(playlist: Playlist) {
     openTab('playlist', `pl-${playlist.platform}-${playlist.id}`, playlist.name, async () => {
-      const d = await fetchPlaylistDetail(playlist.platform, playlist.id);
+      const d = await fetchPlaylistDetail(playlist.platform, playlist.id, qualityPref);
       return {
         name: d.name,
         cover: d.cover,
@@ -255,6 +258,9 @@ export default function App() {
         count: d.count,
         resolvedCount: d.resolvedCount,
         flacCount: d.flacCount,
+        mp3Count: d.mp3Count,
+        pendingCount: d.pendingCount,
+        noSrcCount: d.noSrcCount,
         totalCount: d.totalCount,
         songs: d.songs,
       };
@@ -263,23 +269,24 @@ export default function App() {
 
   function handleOpenArtist(artist: Artist) {
     openTab('artist', `ar-${artist.platform}-${artist.id}`, artist.name, async () => {
-      const d = await fetchArtistSongs(artist.platform, artist.id, artist.name);
+      const d = await fetchArtistSongs(artist.platform, artist.id, artist.name, qualityPref);
       return { ...d, name: d.name || artist.name, cover: d.cover || artist.avatar };
     });
   }
 
   function handleOpenAlbum(album: Album) {
     openTab('album', `al-${album.platform}-${album.id}`, album.name, async () => {
-      const d = await fetchAlbumSongs(album.platform, album.id, album.name);
+      const d = await fetchAlbumSongs(album.platform, album.id, album.name, qualityPref);
       return { ...d, name: d.name || album.name, cover: d.cover || album.cover };
     });
   }
 
   function handleImportPlaylist(url: string) {
     openTab('import', `url-${url}`, '歌单导入中…', async () => {
-      const detail = await importPlaylist(url);
+      const detail = await importPlaylist(url, qualityPref);
+      const got = detail.resolvedCount ?? detail.songs.length;
       pushToast(
-        `已导入歌单：${detail.name}（${detail.flacCount ?? detail.resolvedCount ?? detail.songs.length} 首 FLAC）`,
+        `已导入歌单：${detail.name}（${got} 首可播${detail.mp3Count ? `，其中 ${detail.mp3Count} 首 MP3` : ''}）`,
         'ok'
       );
       return detail;
@@ -307,7 +314,7 @@ export default function App() {
     try {
       // 传时长（毫秒→秒）给后端做短片段识别；无时长则后端按无时长处理。
       const durSec = song.duration ? Math.round(song.duration / 1000) : null;
-      const info = await resolveSongUrl(song.id, song.src || 'netease', durSec);
+      const info = await resolveSongUrl(song.id, song.src || 'netease', durSec, qualityPref);
       if (!info || !info.url) throw new Error('无可用直链');
       const updated: Song = {
         ...song,
@@ -317,6 +324,8 @@ export default function App() {
         format: info.format,
         br: info.br,
         flac: info.format === 'FLAC',
+        provider: info.provider,
+        degraded: !!info.degraded,
         fromPlatform: song.platform || 'netease',
         resolveError: undefined,
       };
@@ -363,7 +372,7 @@ export default function App() {
         src: s.src || 'netease',
         duration: s.duration ? Math.round(s.duration / 1000) : null,
       }));
-    if (items.length) void prefetchSongs(items, true);
+    if (items.length) void prefetchSongs(items, true, qualityPref);
   }
 
   // 并发受限地按需解析一批曲目（用于批量下载），整体时限避免长尾拖死。
@@ -424,7 +433,7 @@ export default function App() {
     setCurrentSong(s);
     setCurrentTime(startPos);
     setDuration(0);
-    audio.src = playUrl(s.platform, s.id, s.src);
+    audio.src = playUrl(s.platform, s.id, s.src, qualityPref);
     // 续播（startAt>0）：不在此立即 play，等 loadedmetadata 后 seek 再播；
     // 从头播放：立即 play。
     if (!pendingSeekRef.current) {
@@ -473,7 +482,7 @@ export default function App() {
   // 触发单首下载：生成 /api/download 直链，用隐藏 <a> 点击交给浏览器保存（原生下载，可暂停/重试）。
   function triggerOneDownload(song: Song) {
     const a = document.createElement('a');
-    a.href = downloadUrl(song.platform, song.id, song.title || 'audio', song.src);
+    a.href = downloadUrl(song.platform, song.id, song.title || 'audio', song.src, qualityPref);
     a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
@@ -618,7 +627,7 @@ export default function App() {
       ...d,
     ].slice(0, 200));
     pushToast(`正在保存到 NAS：${s.title || '音频'}`);
-    const r = await saveSong(s.platform, s.id, s.title || '音频', artist, s.src);
+    const r = await saveSong(s.platform, s.id, s.title || '音频', artist, s.src, qualityPref);
     setDownloadingIds((prev) => {
       const n = new Set(prev);
       n.delete(s.id);
@@ -667,7 +676,7 @@ export default function App() {
     let skipped = 0;
     let failed = 0;
     await runPool(songs, 4, async (s, i) => {
-      const r = await saveSong(s.platform, s.id, s.title || '音频', s.artist || '未知', s.src);
+      const r = await saveSong(s.platform, s.id, s.title || '音频', s.artist || '未知', s.src, qualityPref);
       let st: DownloadItem['status'];
       if (r.status === 'saved') {
         st = '已保存';
@@ -700,7 +709,7 @@ export default function App() {
       <main className={drawerOpen ? 'app-main app-main--pushed' : 'app-main'}>
         {upstreamDown ? (
           <div className="upstream-alert" role="status">
-            音源解析服务（Solara）暂时不可用，歌都在曲库里、只是暂时取不到文件。恢复后点任意曲目的「重试」即可。
+            音源解析服务暂时不可用（上游故障），歌都在曲库里、只是暂时取不到文件。恢复后点任意曲目的「重试」即可。
           </div>
         ) : null}
         <Hero
@@ -806,6 +815,8 @@ export default function App() {
         historyCount={history.length}
         downloadMode={downloadMode}
         onDownloadModeChange={setDownloadMode}
+        qualityPref={qualityPref}
+        onQualityPrefChange={setQualityPref}
         onClearDownloads={() => {
           setDownloads([]);
           pushToast('已清空下载记录');

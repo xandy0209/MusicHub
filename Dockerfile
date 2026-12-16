@@ -22,9 +22,11 @@ ENV NODE_ENV=production
 ENV PORT=8787
 ENV TZ=Asia/Shanghai
 
-# 运行期只需：server 代码 + 其依赖（含 node_modules） + 已构建的前端
+# 运行期只需：server 代码 + 其依赖（含 node_modules） + 已构建的前端 + 音源配置
 COPY --from=build /app/server ./server
 COPY --from=build /app/client/dist ./client/dist
+# 音源配置（config/sources.json）：容器里带一份默认值；要持久化修改，请在 compose 里挂载 ./config:/app/config
+COPY --from=build /app/config ./config
 
 EXPOSE 8787
 

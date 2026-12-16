@@ -7,10 +7,13 @@ import { existsSync, createWriteStream } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { promises as dnsPromises } from 'node:dns';
 import { adapters, adapterMap, listPlatforms } from './adapters/index.js';
-import { solaraAdapter, resolveFlac, probe as probeSolara, markSolaraUnreachable, isSolaraLikelyDown, isSolaraHardDown } from './adapters/solara.js';
+import { solaraAdapter, resolveFlac, probe as probeSolara, markSolaraUnreachable, isSolaraLikelyDown, isSolaraHardDown, solaraBase, solaraEnabled } from './adapters/solara.js';
 import { neteaseAdapter, probe as probeNetease, probeDetail as probeNeteaseDetail } from './adapters/netease.js';
 import { playlistImport, isPlaylistUrl, searchPlaylists, synthesizePlaylistUrl, getArtistSongs, getAlbumSongs } from './adapters/playlist-import.js';
 import { enqueuePrefetch, dropPrefetch, prefetchStats } from './prefetch.js';
+import { resolveSongUrl, resolveRawUrl, normalizePref } from './resolve-url.js';
+import { mp3Status, resetMp3State } from './adapters/mp3.js';
+import { sourcesConfigState, saveSourcesConfig, sourceConfigWritable } from './sources-config.js';
 
 // 全局兜底：各平台适配器都会对外网做 fetch，第三方库/上游偶发异常
 // （如未捕获的 unhandledRejection）不应拖垮整个后端。仅记录、不让进程退出。
@@ -113,6 +116,44 @@ app.get('/api/health', async (req, res) => {
 // 平台列表（含接入状态）
 app.get('/api/platforms', (_req, res) => {
   res.json(listPlatforms());
+});
+
+// —— 音源配置（可配置、热生效）——
+// 免费音源（Solara / 320K 备用源）会换域名、会改字段，全部抽到 config/sources.json，
+// 设置面板可直接改并保存；改完立即生效（不用重启、不用重新构建镜像）。
+app.get('/api/sources/config', (_req, res) => {
+  const st = sourcesConfigState();
+  res.json({
+    ...st,
+    writable: sourceConfigWritable(),
+    status: {
+      solara: { enabled: solaraEnabled(), base: solaraBase(), likelyDown: isSolaraLikelyDown() || isSolaraHardDown() },
+      mp3: mp3Status(),
+    },
+  });
+});
+
+app.put('/api/sources/config', (req, res) => {
+  // 兼容两种 body：直接是配置对象，或 { config: {...} }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const input = body.config !== undefined ? body.config : body;
+  try {
+    saveSourcesConfig(input);
+    // 换源/改地址后重置熔断与直链缓存，避免旧状态继续影响新配置。
+    resetMp3State();
+    const st = sourcesConfigState();
+    res.json({
+      ok: true,
+      ...st,
+      writable: sourceConfigWritable(),
+      status: {
+        solara: { enabled: solaraEnabled(), base: solaraBase(), likelyDown: isSolaraLikelyDown() || isSolaraHardDown() },
+        mp3: mp3Status(),
+      },
+    });
+  } catch (e) {
+    res.status(400).json({ error: e.message || '配置不合法' });
+  }
 });
 
 // 可选「搜索源」列表：前端在搜索前据此渲染多选（可复选）。
@@ -310,7 +351,7 @@ async function importPlaylistRoute(req, res) {
   const url = String(req.query.q || req.query.url || '').trim();
   if (!url) return res.status(400).json({ error: '缺少歌单地址' });
   try {
-    const detail = await playlistImport.importPlaylist(url);
+    const detail = await playlistImport.importPlaylist(url, normalizePref(req.query.pref));
     res.json(detail);
   } catch (e) {
     res.status(502).json({
@@ -327,31 +368,32 @@ app.get('/api/playlist/import', importPlaylistRoute);
 // 注：这是「用户点击播放/下载」的按需解析入口，无外层 deadline，可给跳板更宽裕的超时
 // （9s）以适配 NAS 慢链路，尽量拿到 FLAC；批量解析走各自的短超时 + 整体 deadline。
 app.get('/api/song/url', async (req, res) => {
-  const { platform, id, src, dur } = req.query;
+  const { platform, id, src, dur, pref } = req.query;
   const adapter = adapterMap[String(platform)];
   if (!adapter || !adapter.connected) return res.status(404).json({ error: '平台未接入' });
   // 用户点击优先：若这首歌还在预热队列里排队，先摘掉，避免「用户等、后台还在替它重试」。
   dropPrefetch(String(id), src ? String(src) : undefined);
-  // dur：曲目真实时长（秒），用于短片段识别；retries：空直链/截断时自动重试（上游时变）。
+  // dur：曲目真实时长（秒），用于短片段识别；pref：flac=无损优先 / mp3=标准音质优先。
   const durNum = dur && !Number.isNaN(Number(dur)) ? Number(dur) : null;
   try {
-    const info = await adapter.songUrl(String(id), src ? String(src) : undefined, 22000, {
-      duration: durNum,
-      retries: 1,
-    });
+    const { info, provider, degraded, verdict } = await resolveSongUrl(
+      String(id),
+      src ? String(src) : undefined,
+      { pref, duration: durNum, timeoutMs: 22000, retries: 1, byUser: true }
+    );
     if (!info || !info.url) {
-      // 区分「上游故障」与「这首歌确实没有音源」，前端据此给出不同提示：
-      // 上游挂了（连续快失败，如 Cloudflare 521）→ 503，绝不能报成「暂无音源」，
-      // 否则用户会以为整屏歌都没版权。
-      if (isSolaraLikelyDown() || isSolaraHardDown()) {
+      // verdict 由 resolve-url.js 判定：down=上游故障，miss=这首歌确实没有。
+      // 上游挂了报 503，绝不能报成「暂无音源」，否则用户会以为整屏歌都没版权。
+      if (verdict === 'down') {
         return res.status(503).json({
-          error: '音源解析服务（Solara）暂时不可用，请稍后重试',
+          error: '音源解析服务暂时不可用，请稍后重试',
           code: 'UPSTREAM_UNAVAILABLE',
         });
       }
       return res.status(404).json({ error: '未获取到直链（可能无版权或需登录）' });
     }
-    res.json(info);
+    // provider / degraded 告诉前端这条链是哪来的、有没有从无损降到 MP3。
+    res.json({ ...info, provider: info.provider || provider, degraded: !!degraded });
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -361,10 +403,11 @@ app.get('/api/song/url', async (req, res) => {
 // 写入 urlCache（新鲜期 10 分钟）。用户随后点击时 /api/song/url 直接命中缓存，
 // 从 10~17 秒降到几十毫秒。返回体里 ready 是本来就在新鲜期内的曲目，前端可据此立刻点亮徽标。
 app.post('/api/prefetch', (req, res) => {
-  const { items, reset } = req.body || {};
+  const { items, reset, pref } = req.body || {};
   if (!Array.isArray(items)) return res.status(400).json({ error: '缺少 items' });
   // 上限 200 条：预热是「帮用户抢时间」的优化，不能变成批量解析入口去压上游。
-  const r = enqueuePrefetch(items.slice(0, 200), { reset: !!reset });
+  // 透传 pref：预热必须与用户随后点击用同一音质档，否则预热了也对不上（缓存键不同）。
+  const r = enqueuePrefetch(items.slice(0, 200), { reset: !!reset, pref });
   return res.json({ ...r, stats: prefetchStats() });
 });
 
@@ -376,31 +419,31 @@ app.get('/api/playlist/detail', async (req, res) => {
   if (!platform || !id) return res.status(400).json({ error: '缺少 platform 或 id' });
   const url = synthesizePlaylistUrl(String(platform), String(id));
   try {
-    const detail = await playlistImport.importPlaylist(url);
+    const detail = await playlistImport.importPlaylist(url, normalizePref(req.query.pref));
     res.json(detail);
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
 });
 
-// 歌手详情：返回该歌手的曲目（统一解析为 FLAC）
+// 歌手详情：返回该歌手的曲目（按 pref 解析：flac=无损优先 / mp3=标准音质优先）
 app.get('/api/artist/detail', async (req, res) => {
-  const { platform, id, name } = req.query;
+  const { platform, id, name, pref } = req.query;
   if (!platform || !id) return res.status(400).json({ error: '缺少 platform 或 id' });
   try {
-    const detail = await getArtistSongs(String(platform), String(id), String(name || ''));
+    const detail = await getArtistSongs(String(platform), String(id), String(name || ''), normalizePref(pref));
     res.json(detail);
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
 });
 
-// 专辑详情：返回该专辑的曲目（统一解析为 FLAC）
+// 专辑详情：返回该专辑的曲目（按 pref 解析：flac=无损优先 / mp3=标准音质优先）
 app.get('/api/album/detail', async (req, res) => {
-  const { platform, id, name } = req.query;
+  const { platform, id, name, pref } = req.query;
   if (!platform || !id) return res.status(400).json({ error: '缺少 platform 或 id' });
   try {
-    const detail = await getAlbumSongs(String(platform), String(id), String(name || ''));
+    const detail = await getAlbumSongs(String(platform), String(id), String(name || ''), normalizePref(pref));
     res.json(detail);
   } catch (e) {
     res.status(502).json({ error: e.message });
@@ -422,23 +465,31 @@ app.get('/api/download', async (req, res) => {
 const SAVE_DIR = process.env.SAVE_DIR || '/data/music';
 
 app.get('/api/save', async (req, res) => {
-  const { platform, id, src, title, artist } = req.query;
+  const { platform, id, src, title, artist, pref } = req.query;
   const adapter = adapterMap[String(platform)];
   if (!adapter || !adapter.connected) {
     return res.status(404).json({ status: 'error', error: '平台未接入' });
   }
   let url;
+  let verdict = 'miss';
   try {
-    // 与播放/下载一致：netease 自身直链仅为试听片段，统一改走 Solara 跳板取完整 FLAC 直链。
+    // 与播放/下载一致：netease 自身直链仅为试听片段，统一走统一取链层（按偏好 FLAC / MP3 降级）。
     if (platform === 'netease') {
-      url = await solaraAdapter.rawUrl(String(id), src ? String(src) : 'netease');
+      const r = await resolveSongUrl(String(id), src ? String(src) : 'netease', { pref, timeoutMs: 20000, retries: 1 });
+      url = r.info ? r.info.url : null;
+      verdict = r.verdict;
     } else {
       url = await adapter.rawUrl(String(id), src ? String(src) : undefined);
     }
   } catch {
     url = null;
   }
-  if (!url) return res.status(404).json({ status: 'error', error: '未获取到直链' });
+  if (!url) {
+    if (verdict === 'down') {
+      return res.status(503).json({ status: 'error', error: '音源解析服务暂时不可用', code: 'UPSTREAM_UNAVAILABLE' });
+    }
+    return res.status(404).json({ status: 'error', error: '未获取到直链' });
+  }
 
   try {
     const safe = (s) => String(s || '未知').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
@@ -592,16 +643,19 @@ app.get('/api/cover', async (req, res) => {
 });
 
 async function pipeMedia(req, res, asAttachment) {
-  const { platform, id, src } = req.query;
+  const { platform, id, src, pref } = req.query;
   const title = String(req.query.title || 'audio');
   const adapter = adapterMap[String(platform)];
   if (!adapter || !adapter.connected) return res.status(404).json({ error: '平台未接入' });
   let url;
+  let verdict = 'miss';
   try {
-    // 关键：netease 自身直链仅为试听片段，一律改走 Solara 跳板取完整 FLAC 直链，
-    // 避免「前端按需解析」后播放/下载仍拿到试听片段。
+    // 关键：netease 自身直链仅为试听片段，一律改走统一取链层（Solara FLAC / 标准音质 MP3 按偏好与降级）。
+    // 与 /api/song/url 共用同一套 pref 语义，保证「前端解析到的档位」=「播放实际用的档位」。
     if (platform === 'netease') {
-      url = await solaraAdapter.rawUrl(String(id), src ? String(src) : 'netease');
+      const r = await resolveSongUrl(String(id), src ? String(src) : 'netease', { pref, timeoutMs: 20000, retries: 1 });
+      url = r.info ? r.info.url : null;
+      verdict = r.verdict;
     } else {
       url = await adapter.rawUrl(String(id), src ? String(src) : undefined);
     }
@@ -610,7 +664,7 @@ async function pipeMedia(req, res, asAttachment) {
   }
   if (!url) {
     // 同样区分「上游故障」与「确实无源」，避免前端把整片播放失败当成没版权。
-    if (platform === 'netease' && (isSolaraLikelyDown() || isSolaraHardDown())) {
+    if (platform === 'netease' && verdict === 'down') {
       return res.status(503).json({ error: '音源解析服务暂时不可用', code: 'UPSTREAM_UNAVAILABLE' });
     }
     return res.status(404).json({ error: '未获取到直链' });

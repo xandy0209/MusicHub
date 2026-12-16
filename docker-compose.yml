@@ -22,4 +22,7 @@ services:
       # 把 NAS 上的音乐目录挂进容器，路径改成你自己的实际目录即可。
       # 飞牛共享音乐目录在 /vol2/1000/Music，映射到容器 /data/music（与 SAVE_DIR 一致）。
       - /vol2/1000/Music:/data/music
+      # 音源配置（config/sources.json）：挂出来后可在网页「设置 → 音源配置」里改并保存，
+      # 重建容器也不会丢；不挂载也能用（容器内默认配置，但重建后修改会丢）。
+      - ./config:/app/config
     restart: unless-stopped

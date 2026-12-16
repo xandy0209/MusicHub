@@ -13,6 +13,7 @@
 import { neteaseAdapter } from './netease.js';
 import { parseQishuiShareUrl } from './qishui.js';
 import { resolveByName, solaraAdapter, isSolaraLikelyDown, isSolaraHardDown } from './solara.js';
+import { resolveSongUrl, normalizePref } from '../resolve-url.js';
 
 const UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
@@ -515,9 +516,10 @@ const PARSERS = {
   migu: parseMigu,
 };
 
-async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 20000) {
+async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 20000, pref = 'flac') {
   const pool = tracks.slice(0, limit);
   const out = new Array(pool.length);
+  const prefNorm = normalizePref(pref);
   // 整体截止：详情解析是重活（80 首逐首取直链，本地可达 20s+）。在受限网络 / 外网反代
   // 场景下极易超过网关超时 → 前端请求失败 → 抽屉整片空白。这里设整体 deadline，
   // 到点即停，未及解析的曲目保留为「待解析」条目（前端点击播放 / 下载时再按需解析），
@@ -554,21 +556,28 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
     }
   }
 
-  // 单首解析：resolveByName 返回 {id,size,format,br,flac}（不含 url），
-  // 返回非空即代表已成功取到直链（内部 songUrl 已校验过 url）。
+  // 单首解析：返回 {id,size,format,br,flac,provider}（或 null）。
   async function resolveOne(t) {
     try {
       if (t.id && t.platform === 'netease') {
-        const ne = neMap.get(String(t.id));
-        // 预筛已知无音源（下架/需 VIP）：不再逐个打 Solara，改做一次按名回查兜底。
-        if (ne && !ne.url) {
-          const alt = await resolveByName(t.title, t.artist);
-          return alt && alt.id ? alt : null;
+        // ⚠️ 「网易云预筛」只在无损优先时用：它依据网易云自身接口判断是否有直链，
+        // 会把 VIP/需登录曲目判成「无音源」直接跳过。但 320K 备用源恰恰能取到这些歌
+        // （实测 2026-12-16：周杰伦整张歌单预筛几乎全负，备用源能正常出链）。
+        // 标准音质优先时不做预筛，直接交给统一取链层（mp3 源单次仅 ~0.7s，浪费也小）。
+        if (prefNorm === 'flac') {
+          const ne = neMap.get(String(t.id));
+          if (ne && !ne.url) {
+            const alt = await resolveByName(t.title, t.artist, 'flac');
+            return alt && alt.id ? alt : null;
+          }
         }
-        // 有音源：先尝试 Solara 升 FLAC（能出 FLAC 就用 FLAC）。
-        const info = await solaraAdapter.songUrl(String(t.id), 'netease', 15000, {
+        // 走统一取链层（按偏好 Solara FLAC / 标准音质 MP3；Solara 挂了自动降级）。
+        const res = await resolveSongUrl(String(t.id), 'netease', {
+          pref: prefNorm,
           duration: t.duration ? t.duration / 1000 : null,
+          timeoutMs: prefNorm === 'mp3' ? 8000 : 15000,
         });
+        const info = res.info;
         if (info && info.url) {
           return {
             id: String(t.id),
@@ -576,15 +585,21 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
             format: info.format || 'MP3',
             br: info.br ?? null,
             flac: info.format === 'FLAC',
+            provider: info.provider,
+            degraded: !!res.degraded,
           };
         }
-        // Solara 无 FLAC：改按「歌名 + 歌手」回查一次兜底（仍走 Solara 取链），
+        // 标准音质优先：备用源 miss 不代表这首歌没音源（Solara 可能还有 FLAC），
+        // 不再做按名回查（慢且同样只走 mp3），留作「待解析」，用户点击时再按完整链路
+        // （mp3 → Solara 兜底）按需解析。
+        if (prefNorm === 'mp3') return null;
+        // 无损优先：改按「歌名 + 歌手」回查一次兜底（仍走 Solara 取链），
         // 绝不返回预筛里的网易云直连 MP3 —— 那对无版权歌曲只是 30 秒试听片段。
-        const alt = await resolveByName(t.title, t.artist);
+        const alt = await resolveByName(t.title, t.artist, 'flac');
         if (alt && alt.id) return alt;
       }
       // 无 id（如汽水歌单只有歌名）：按「歌名 + 歌手」回查。
-      const r = await resolveByName(t.title, t.artist);
+      const r = await resolveByName(t.title, t.artist, prefNorm);
       if (r && r.id) return r;
     } catch {
       /* 交给上层重试 */
@@ -606,6 +621,9 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
       format: r.format || 'MP3',
       br: r.br,
       flac: !!r.flac,
+      provider: r.provider,
+      // 期望无损却只拿到 MP3（Solara 无该曲 FLAC，或 Solara 挂了自动降级到标准音质）→ 标记降级。
+      degraded: r.degraded || (r.format === 'MP3' && prefNorm === 'flac') ? true : undefined,
       resolved: true,
       fromPlatform,
     };
@@ -621,7 +639,8 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
     let idx = 0;
     // 实测（2026-12-16）：12 路并发时 Solara 只能成 6 首，且大量请求拖到超时；
     // 6 路并发时单首成功率明显更高。故 6 路，20s 窗口内跑完首轮、次轮尽量补。
-    const CONC = 6;
+    // 标准音质（mp3 备用源）单次仅 ~0.7s 且实测 12 路并发不限流，故放宽到 8 路。
+    const CONC = prefNorm === 'mp3' ? 8 : 6;
     async function runner() {
       while (idx < pool.length) {
         if (Date.now() > deadline) return; // 到点停止，剩余留作「待解析」
@@ -669,7 +688,9 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
   for (let i = 0; i < pool.length; i++) {
     if (out[i]) continue;
     const t = pool[i];
-    const pending = !attempted.has(t);
+    // 标准音质优先时，批量阶段 mp3 源 miss 不判定为「无音源」（Solara 可能有），
+    // 统一留作待解析，点击时再按完整链路（mp3 → Solara）兜底；避免把可播曲目显示成「暂无音源」。
+    const pending = !attempted.has(t) || prefNorm === 'mp3';
     out[i] = {
       id: String(t.id || `t${i}`),
       platform: 'solara',
@@ -702,7 +723,7 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
   return out.filter(Boolean);
 }
 
-async function importPlaylist(rawUrl) {
+async function importPlaylist(rawUrl, pref = 'flac') {
   let u = rawUrl.trim();
   if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
   const platform = detectPlatformByUrl(u);
@@ -716,10 +737,12 @@ async function importPlaylist(rawUrl) {
   // 超过截止未解析的曲目标记为「待解析」，点击播放 / 下载时再按需补解析，
   // 故这里把上限放宽到 500，让整张歌单都可见、可下载，而不被静默截断
   // （待解析条目不产生额外请求，详情耗时与数量无关）。
-  const songs = await resolveFlacTracks(parsed.tracks, parsed.platform, PLAYLIST_TRACK_LIMIT);
+  const songs = await resolveFlacTracks(parsed.tracks, parsed.platform, PLAYLIST_TRACK_LIMIT, 20000, pref);
   const resolvedCount = songs.filter((s) => s.resolved).length;
   const flacCount = songs.filter((s) => s.flac).length;
+  const mp3Count = songs.filter((s) => s.format && !s.flac).length;
   const pendingCount = songs.filter((s) => s.pending).length;
+  const noSrcCount = songs.filter((s) => !s.format && !s.pending).length;
   return {
     id: u,
     platform: parsed.platform,
@@ -729,7 +752,9 @@ async function importPlaylist(rawUrl) {
     count: parsed.count || parsed.tracks.length,
     resolvedCount,
     flacCount,
+    mp3Count,
     pendingCount,
+    noSrcCount,
     totalCount: parsed.tracks.length,
     songs,
   };
@@ -757,12 +782,12 @@ async function rawAlbumSongs(platform, id) {
   return neteaseAdapter.albumSongs(id);
 }
 
-export async function getArtistSongs(platform, id, fallbackName = '') {
+export async function getArtistSongs(platform, id, fallbackName = '', pref = 'flac') {
   const raw = await rawArtistSongs(platform, id);
   // 热门曲目常达上百首，全部解析会让用户等几十秒；这里取前 ARTIST_TRACK_LIMIT 首，
   // 并让 count 与实际解析数量一致（否则会出现「共 100 首」但列表只有 80 条）。
   const pool = raw.slice(0, ARTIST_TRACK_LIMIT);
-  const songs = await resolveFlacTracks(pool, platform, ARTIST_TRACK_LIMIT);
+  const songs = await resolveFlacTracks(pool, platform, ARTIST_TRACK_LIMIT, 20000, pref);
   return summarize(fallbackName, songs, raw.length, '热门');
 }
 
@@ -791,10 +816,10 @@ function summarize(name, songs, totalRaw, prefix = '共') {
   };
 }
 
-export async function getAlbumSongs(platform, id, fallbackName = '') {
+export async function getAlbumSongs(platform, id, fallbackName = '', pref = 'flac') {
   const raw = await rawAlbumSongs(platform, id);
   const pool = raw.slice(0, ALBUM_TRACK_LIMIT);
-  const songs = await resolveFlacTracks(pool, platform, ALBUM_TRACK_LIMIT);
+  const songs = await resolveFlacTracks(pool, platform, ALBUM_TRACK_LIMIT, 20000, pref);
   return summarize(fallbackName, songs, raw.length, '共');
 }
 
