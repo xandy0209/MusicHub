@@ -1,8 +1,7 @@
 name: Build and push image
 
-# 推送到 main 或打 v* 标签时，自动多架构构建并推送到 GitHub Container Registry (GHCR)
-# 如需额外推送到阿里云 ACR，请先在本仓库 Settings → Secrets → Actions 配置 ACR_USERNAME / ACR_PASSWORD，
-# 再恢复 ACR 登录步骤与镜像地址（个人版 ACR 须关闭 provenance/sbom）。
+# 推送到 main 或打 v* 标签时，自动多架构构建并同时推送到 GitHub Container Registry (GHCR)
+# 与阿里云容器镜像服务 ACR（国内 NAS 拉取用 ACR；GHCR 作为海外备用）。
 on:
   push:
     branches: [main]
@@ -33,12 +32,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Log in to Aliyun ACR
+        uses: docker/login-action@v3
+        with:
+          registry: crpi-279qcm9u4zya3ofn.cn-hangzhou.personal.cr.aliyuncs.com
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: |
             ghcr.io/xandy0209/resonate
+            crpi-279qcm9u4zya3ofn.cn-hangzhou.personal.cr.aliyuncs.com/xandy0416/resonate
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
