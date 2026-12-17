@@ -48,6 +48,9 @@ export function search(q: string, type = 'all', limit?: number, sources?: string
 export interface SearchSource {
   id: string;
   name: string;
+  /** 该源实际参与关键词搜索的分类（song/playlist/artist/album），用于 chips 能力标注 */
+  types?: string[];
+  role?: string;
 }
 export function fetchSearchSources(): Promise<SearchSource[]> {
   return get<SearchSource[]>(`${BASE}/search-sources`);
@@ -127,6 +130,8 @@ export interface SongUrlInfo {
   format: string | null;
   provider?: string;
   degraded?: boolean;
+  /** 无损暂时取不到（限流/超时），不是没源：前端保持"待解析"，稍后重试即可拿到真 FLAC */
+  pending?: boolean;
 }
 export function resolveSongUrl(
   id: string,
@@ -241,7 +246,14 @@ export interface DeepHealth {
     verdict: string[];
     dns: DeepHealthDns[];
     internet: DeepHealthProbe;
-    adapters: { netease: DeepHealthProbe; neteaseDetail?: DeepHealthProbe; solara: DeepHealthProbe };
+    adapters: {
+      netease: DeepHealthProbe;
+      neteaseDetail?: DeepHealthProbe;
+      solara: DeepHealthProbe;
+      joox?: DeepHealthProbe;
+      qq?: DeepHealthProbe;
+      migu?: DeepHealthProbe;
+    };
   };
 }
 

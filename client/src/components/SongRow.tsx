@@ -4,7 +4,9 @@ import { formatDuration, formatSize, coverUrl } from '../api';
 
 const SRC_LABEL: Record<string, string> = {
   netease: '网易云',
-  joox: 'Joox',
+  qq: 'QQ 音乐',
+  migu: '咪咕音乐',
+  joox: 'JOOX',
   bilibili: 'B站',
   kuwo: '酷我',
   kugou: '酷狗',
@@ -24,6 +26,8 @@ interface SongRowProps {
   onRetry?: () => void;
   /** 该曲正在解析音源（首次解析可达 10s+，转圈给即时反馈） */
   resolving?: boolean;
+  /** 所在列表的「待解析」曲目正在后台自动补全（徽标显示「自动解析中」而非「点击解析」） */
+  autoResolving?: boolean;
 }
 
 export default function SongRow({
@@ -37,6 +41,7 @@ export default function SongRow({
   onToggleSelect,
   onRetry,
   resolving = false,
+  autoResolving = false,
 }: SongRowProps) {
   // 按钮是否禁用：仅当「按需解析尝试过且失败（无可用音源）」才置灰禁用。
   // 未解析（format 为空但 resolveFailed 未标记）时按钮可用，点击后实时取完整 FLAC 直链。
@@ -81,21 +86,47 @@ export default function SongRow({
                 {song.flac ? 'FLAC' : song.br ? `MP3 ${song.br}K` : song.format}
               </span>
               {song.degraded ? (
-                <span className="badge badge--src" title="无损音源暂不可用，已自动改用 320K 标准音质">
-                  降级
-                </span>
+                onRetry ? (
+                  <button
+                    type="button"
+                    className="badge badge--src badge--action"
+                    title="无损音源暂不可用，已自动改用 320K 标准音质。点击重新尝试获取无损"
+                    onClick={onRetry}
+                    disabled={resolving}
+                  >
+                    {resolving ? '重取中…' : '降级 · 重取无损'}
+                  </button>
+                ) : (
+                  <span className="badge badge--src" title="无损音源暂不可用，已自动改用 320K 标准音质">
+                    降级
+                  </span>
+                )
               ) : null}
             </>
           ) : upstreamDown ? (
             <span className="badge badge--src" title="音源服务暂时故障，曲目本身没问题">服务重试</span>
           ) : song.resolveFailed ? (
             <span className="badge badge--muted">暂无音源</span>
+          ) : autoResolving ? (
+            <span className="badge badge--pending badge--pending-auto" title="后台自动解析中，无需手动操作">
+              <span className="spinner spinner--xs" aria-hidden="true" />
+              自动解析中
+            </span>
           ) : (
             <span className="badge badge--pending">点击解析</span>
           )}
-          {song.fromPlatform && song.fromPlatform !== 'netease' ? (
-            <span className="badge badge--src">{SRC_LABEL[song.fromPlatform] || song.fromPlatform}</span>
-          ) : null}
+          {(() => {
+            // 来源平台：发现来源优先（fromPlatform），否则用 platform；
+            // 「solara」只是取链跳板的内部标记，展示时按网易云处理。
+            const key = song.fromPlatform || song.platform;
+            const label = SRC_LABEL[key] || (key === 'solara' ? '网易云' : '');
+            if (!label) return null;
+            return (
+              <span className="badge badge--src" title={`来源平台：${label}`}>
+                来源：{label}
+              </span>
+            );
+          })()}
         </div>
       </div>
 

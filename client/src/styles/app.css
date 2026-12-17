@@ -276,6 +276,14 @@ a { color: inherit; }
   margin-right: var(--space-2xs);
   user-select: none;
 }
+.source-toggles__hint {
+  font-size: var(--text-xs);
+  color: var(--color-neutral);
+  opacity: 0.72;
+  margin-left: var(--space-2xs);
+  user-select: none;
+  cursor: help;
+}
 .source-chip {
   border: var(--rule-hair) solid var(--color-rule-2);
   background: var(--color-paper-2);
@@ -298,6 +306,51 @@ a { color: inherit; }
   font-weight: 600;
 }
 .source-chip--on:hover { filter: brightness(1.06); color: var(--color-accent-ink); }
+/* chip 内的能力标注（「全类」/「仅歌单」）：弱化显示，不抢名字的视觉权重 */
+.source-chip__cap {
+  font-weight: 400;
+  font-size: 0.92em;
+  opacity: 0.72;
+}
+
+/* 逐源失败提示：比顶部整屏告警更轻，紧贴在结果标签页下方 */
+.source-status {
+  margin: var(--space-sm) 0 0;
+  padding: var(--space-2xs) var(--space-sm);
+  border: var(--rule-hair) solid color-mix(in oklch, var(--color-accent-2) 45%, transparent);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in oklch, var(--color-accent-2) 8%, transparent);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--color-ink);
+}
+.source-status__title { font-weight: 600; }
+.source-status__hint {
+  margin-left: var(--space-2xs);
+  color: var(--color-neutral);
+}
+
+/* 搜索模式提示行：区分「关键词搜索」与「歌单链接导入」，后者不受搜索源影响 */
+.search-mode {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2xs);
+  margin: var(--space-2xs) 0 0;
+  padding-inline: var(--space-xs);
+  font-size: var(--text-xs);
+  color: var(--color-neutral);
+}
+.search-mode--link { color: var(--color-accent); font-weight: 600; }
+.search-mode__sub { font-weight: 400; color: var(--color-neutral); opacity: 0.85; }
+.source-toggles--disabled .source-chip {
+  opacity: 0.45;
+  cursor: not-allowed;
+  filter: grayscale(0.4);
+}
+.source-toggles--disabled .source-chip--on { opacity: 0.55; }
+.source-toggles--disabled .source-chip:hover { border-color: var(--color-rule-2); color: var(--color-neutral); }
 
 /* ─────────────────────── 结果区 ─────────────────────── */
 /* 结果区底部不再留白：与页脚之间的间距统一由 .foot-stmt 的 padding-top 提供（当前 100px），
@@ -436,6 +489,23 @@ a { color: inherit; }
   color: var(--color-accent-2);
   border-color: color-mix(in oklch, var(--color-accent-2) 40%, transparent);
 }
+/* 可点击的降级徽标：点击后强制以无损档重新取链，hover 给出可交互反馈 */
+.badge--action {
+  font-family: inherit;
+  background: transparent;
+  cursor: pointer;
+  text-transform: none;
+  letter-spacing: 0;
+  transition: filter 0.15s ease, background 0.15s ease;
+}
+.badge--action:hover:not(:disabled) {
+  filter: brightness(1.18);
+  background: color-mix(in oklch, var(--color-accent-2) 14%, transparent);
+}
+.badge--action:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
 .badge--flac {
   color: var(--color-ink);
   background: color-mix(in oklch, var(--color-accent) 22%, transparent);
@@ -452,6 +522,17 @@ a { color: inherit; }
   background: transparent;
   border-style: dashed;
   border-color: color-mix(in oklch, var(--color-neutral) 55%, transparent);
+}
+/* 自动解析中的徽标：虚线仍表示「未完成」，但带有转圈表示无需用户操作 */
+.badge--pending-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+}
+.spinner--xs {
+  width: 0.72rem;
+  height: 0.72rem;
+  border-width: 1.5px;
 }
 .song-row--unavailable { opacity: 0.62; }
 .song-row--unavailable .song-row__title { color: var(--color-muted); }
@@ -693,6 +774,29 @@ a { color: inherit; }
   right: var(--drawer-width);
   z-index: calc(var(--z-modal) + 50);
 }
+/* 缩小态：收成右下角迷你胶囊（封面 + 歌名 + 播放/展开/关闭），尽量不遮挡正文 */
+.player--mini {
+  inset: auto var(--page-gutter) calc(var(--space-sm) + env(safe-area-inset-bottom)) auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  width: auto;
+  max-width: min(320px, calc(100vw - var(--page-gutter) * 2));
+  padding: var(--space-2xs) var(--space-2xs) var(--space-2xs) var(--space-xs);
+  border: var(--rule-hair) solid var(--color-rule-2);
+  border-radius: var(--radius-pill);
+  box-shadow: 0 10px 28px var(--color-shadow);
+}
+.player--mini .player__cover--mini { width: 30px; height: 30px; border-radius: 50%; }
+.player__mini-title { min-width: 0; max-width: 130px; font-size: var(--text-xs); }
+.player__mini-actions { display: flex; align-items: center; gap: 0; flex-shrink: 0; }
+.icon-btn--sm { width: 32px; height: 32px; border-color: transparent; background: transparent; }
+.icon-btn--sm svg { width: 1rem; height: 1rem; }
+/* 歌单抽屉打开时：迷你胶囊同样左移避让，不被抽屉遮住 */
+.player--mini.player--shifted {
+  right: calc(var(--drawer-width) + var(--page-gutter));
+  z-index: calc(var(--z-modal) + 50);
+}
 
 /* 主内容容器：默认占满视口；歌单抽屉打开时整体左移（push 布局），
    给右侧抽屉腾出空间，使抽屉不再遮挡主页面内容。子块 .shell 会在收缩后的
@@ -723,6 +827,7 @@ a { color: inherit; }
   .app-main--pushed { margin-right: 0; }
   .app-top--pushed { margin-right: 0; }
   .player--shifted { right: 0; z-index: 100; }
+  .player--mini.player--shifted { right: var(--page-gutter); z-index: 100; }
 }
 
 /* ─────────────────────── 抽屉（歌单详情 / 下载队列） ─────────────────────── */
@@ -1116,6 +1221,17 @@ a { color: inherit; }
   font-size: var(--text-sm);
   color: var(--color-muted);
 }
+.set-list__name {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--color-ink);
+}
+.set-list__role {
+  font-size: var(--text-xs);
+  color: var(--color-neutral);
+}
+.set-list__item > .set-dot { flex: none; white-space: nowrap; }
 .set-dot { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--color-neutral); }
 .set-dot--ok { color: var(--color-success); }
 

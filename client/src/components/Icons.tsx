@@ -57,6 +57,24 @@ export function CloseIcon(props: SVGProps<SVGSVGElement>) {
   );
 }
 
+// 缩小（收起到右下角迷你条）：向下箭头
+export function MinimizeIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M6 9l6 6 6-6" />
+    </svg>
+  );
+}
+
+// 展开（从迷你条还原）：向上箭头
+export function ExpandIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M6 15l6-6 6 6" />
+    </svg>
+  );
+}
+
 export function MusicIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <svg {...base} {...props}>

@@ -42,12 +42,14 @@ interface DrawerProps {
   onRetrySong?: (s: Song) => void;
   /** 正在解析音源的曲目 id（用于播放按钮转圈反馈） */
   resolvingId?: string | null;
+  /** 当前标签的「待解析」曲目正在后台自动补全（无需用户逐首点击） */
+  autoResolving?: boolean;
 }
 
 export default function CollectionDrawer({
   open, tabs, activeTabId, playingId, downloadingIds,
   onSelectTab, onCloseTab, onCloseAll,
-  onPlaySong, onDownloadSong, onDownloadSongs, onRetryActive, onRetrySong, resolvingId,
+  onPlaySong, onDownloadSong, onDownloadSongs, onRetryActive, onRetrySong, resolvingId, autoResolving,
 }: DrawerProps) {
   // Esc 关闭整个抽屉（全部标签）
   useEffect(() => {
@@ -138,15 +140,19 @@ export default function CollectionDrawer({
       return n;
     });
   const total = detail?.totalCount ?? detail?.count ?? songs.length;
-  const flacCount = detail?.flacCount ?? songs.filter((s) => s.flac).length;
+  // 统计一律从当前 songs 实时计算（不再用详情接口返回的静态计数）：
+  // 后台自动解析逐首完成后，这里能立刻反映最新进度，而不是一直停在「待解析 N 首」。
+  const flacCount = songs.filter((s) => s.flac).length;
   const mp3Count = songs.filter((s) => !s.flac && !!s.format).length;
-  // 待解析（详情整体超时截断，点击播放/下载时再按需解析）与「确认无音源」分开统计，
+  // 待解析（尚未取到直链、也未被判定无源/上游故障）与「确认无音源」分开统计，
   // 避免把「没来得及解析」误显示成「没有音源」。
-  const pendingCount = detail?.pendingCount ?? songs.filter((s) => s.pending).length;
+  const pendingCount = songs.filter(
+    (s) => !s.format && !s.resolveFailed && s.resolveError !== 'upstream'
+  ).length;
   // 上游故障导致的「没取到文件」单独计数：它既不是「暂无音源」也不是正常的「待解析」。
   const upstreamCount = songs.filter((s) => !s.format && s.resolveError === 'upstream').length;
   const noSource = Math.max(0, total - flacCount - mp3Count - pendingCount - upstreamCount);
-  const incomplete = !!detail && songs.length > 0 && (flacCount < total || pendingCount > 0);
+  const incomplete = !!detail && songs.length > 0 && (flacCount < total || pendingCount > 0 || upstreamCount > 0);
   const error = active?.error;
 
   return (
@@ -255,7 +261,11 @@ export default function CollectionDrawer({
                         共 {total} 首：
                         {flacCount > 0 || mp3Count === 0 ? `FLAC ${flacCount} 首` : ''}
                         {mp3Count > 0 ? `${flacCount > 0 ? ' · ' : ''}MP3 ${mp3Count} 首` : ''}
-                        {pendingCount > 0 ? ` · 待解析 ${pendingCount} 首（点击播放 / 下载时自动解析）` : ''}
+                        {pendingCount > 0
+                          ? autoResolving
+                            ? ` · 正在自动解析剩余 ${pendingCount} 首（后台进行，可边解析边播放 / 下载）`
+                            : ` · 待解析 ${pendingCount} 首（点击播放 / 下载时自动解析）`
+                          : ''}
                         {noSource > 0 ? ` · 暂无音源 ${noSource} 首（音源限流或曲库未收录）` : ''}。
                       </>}
                 </span>
@@ -306,6 +316,7 @@ export default function CollectionDrawer({
                   isPlaying={playingId === s.id}
                   isDownloading={downloadingIds.has(s.id)}
                   resolving={resolvingId === s.id}
+                  autoResolving={autoResolving}
                   selectable
                   selected={selIds.has(s.id)}
                   onToggleSelect={() => toggleSelectOne(s.id)}

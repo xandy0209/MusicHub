@@ -19,7 +19,7 @@ interface SettingsDrawerProps {
   onQualityPrefChange: (p: QualityPref) => void;
 }
 
-const LIMIT_OPTIONS = [30, 60, 100, 200];
+const LIMIT_OPTIONS = [5, 10, 15, 20, 25, 30, 50, 100, 200];
 
 export default function SettingsDrawer({
   open,
@@ -109,7 +109,7 @@ export default function SettingsDrawer({
     }
   }
 
-  const diagRows: { label: string; ok: boolean; detail: string }[] = [];
+  const diagRows: { label: string; ok: boolean; detail: string; hint?: string }[] = [];
   if (diag) {
     const d = diag.deep;
     diagRows.push({
@@ -135,12 +135,40 @@ export default function SettingsDrawer({
       });
     }
     diagRows.push({
-      label: '曲库跳板',
+      label: 'Solara 曲库跳板（单曲直链）',
       ok: d.adapters.solara.ok,
       detail: d.adapters.solara.ok
         ? `${d.adapters.solara.sample ?? 0} 条命中 · ${d.adapters.solara.ms}ms`
         : d.adapters.solara.error || '失败',
+      hint: '只用于单曲直链解析（不作为搜索源）。自检是一次真实检索请求，需经公共节点回源，正常约 1 秒、上游繁忙时可达 10~17 秒（超时上限 20 秒，与实际取链口径一致）。已解析成功并缓存的曲目不受此刻自检结果影响。',
     });
+    if (d.adapters.joox) {
+      const jx = d.adapters.joox;
+      diagRows.push({
+        label: 'JOOX 曲库搜索（单曲）',
+        ok: jx.ok,
+        detail: jx.ok ? `${jx.sample ?? 0} 条命中 · ${jx.ms}ms` : jx.error || '失败',
+        hint: 'JOOX 独立曲库（真 FLAC），自检为一次真实单曲搜索（超时上限 20 秒，与实际取链口径一致）；播放取链仍走 Solara 的 source=joox。',
+      });
+    }
+    if (d.adapters.qq) {
+      const qx = d.adapters.qq;
+      diagRows.push({
+        label: 'QQ 音乐（歌单搜索）',
+        ok: qx.ok,
+        detail: qx.ok ? `${qx.sample ?? 0} 条命中 · ${qx.ms}ms` : qx.error || '失败',
+        hint: 'QQ 音乐在本系统中只作歌单来源（仅搜歌单），自检为一次真实歌单搜索（超时上限 6 秒）。',
+      });
+    }
+    if (d.adapters.migu) {
+      const mx = d.adapters.migu;
+      diagRows.push({
+        label: '咪咕音乐（歌单搜索）',
+        ok: mx.ok,
+        detail: mx.ok ? `${mx.sample ?? 0} 条命中 · ${mx.ms}ms` : mx.error || '失败',
+        hint: '咪咕音乐在本系统中只作歌单来源（仅搜歌单），自检为一次真实歌单搜索（超时上限 5 秒）。',
+      });
+    }
     for (const x of d.dns) {
       diagRows.push({
         label: `DNS ${x.host}`,
@@ -277,31 +305,49 @@ export default function SettingsDrawer({
                 <span className="set-row__label">可配置音源（热生效）</span>
                 <span className="set-row__hint">
                   免费音源会换域名 / 改字段，这里直接改成新地址即可，不用改代码、不用重启。
+                  下方文本框是完整配置文件 JSON（不是单个网址）：改地址或把对应 enabled 改为 false 即可停用某个源，改完点「保存并生效」。
                   配置文件：{srcState?.path || 'config/sources.json'}
                   {srcState?.writable === false ? '（当前容器内不可写，请改为挂载该文件后编辑）' : ''}
                 </span>
               </div>
               {srcState?.status && (
-                <ul className="set-list">
-                  <li className="set-list__item">
-                    <span>Solara 无损跳板</span>
-                    <span className={`set-dot${srcState.status.solara?.enabled && !srcState.status.solara?.likelyDown ? ' set-dot--ok' : ''}`}>
-                      {srcState.status.solara?.enabled === false
-                        ? '已禁用'
-                        : srcState.status.solara?.likelyDown
-                        ? '暂时不可用'
-                        : '已启用'}
-                    </span>
-                  </li>
-                  {(srcState.status.mp3?.providers || []).map((p) => (
-                    <li className="set-list__item" key={p.id}>
-                      <span>MP3 源 · {p.name || p.id}</span>
-                      <span className={`set-dot${p.enabled && !p.down ? ' set-dot--ok' : ''}`}>
-                        {p.enabled === false ? '已禁用' : p.down ? '暂时不可用' : '已启用'}
+                <>
+                  <ul className="set-list">
+                    <li className="set-list__item">
+                      <span className="set-list__name">
+                        Solara 曲库跳板
+                        <span className="set-list__role">无损直链源（FLAC），对应 JSON 里的 solara.enabled</span>
+                      </span>
+                      <span className={`set-dot${srcState.status.solara?.enabled && !srcState.status.solara?.likelyDown ? ' set-dot--ok' : ''}`}>
+                        {srcState.status.solara?.enabled === false
+                          ? '已禁用'
+                          : srcState.status.solara?.likelyDown
+                          ? '暂时不可用'
+                          : '已启用'}
                       </span>
                     </li>
-                  ))}
-                </ul>
+                    {(srcState.status.mp3?.providers || []).map((p, i, arr) => {
+                      const mp3Off = srcState.status?.mp3?.enabled === false;
+                      const off = mp3Off || p.enabled === false;
+                      return (
+                        <li className="set-list__item" key={p.id}>
+                          <span className="set-list__name">
+                            MP3 备用源{arr.length > 1 ? ` ${i + 1}/${arr.length}` : ''} · {p.name || p.id}
+                            <span className="set-list__role">
+                              320K 备用源{mp3Off ? '（mp3.enabled 总开关已关闭）' : `，对应 JSON 里的 mp3.providers[${i}].enabled`}
+                            </span>
+                          </span>
+                          <span className={`set-dot${!off && !p.down ? ' set-dot--ok' : ''}`}>
+                            {off ? (mp3Off ? '总开关已关' : '已禁用') : p.down ? '暂时不可用' : '已启用'}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <span className="set-row__hint">
+                    以上每行各是一个独立开关：绿色「已启用」= 配置里开着且当前未被熔断；「暂时不可用」= 开着但连续失败被自动熔断（稍后自动恢复）；「已禁用」= 配置里 enabled 为 false。
+                  </span>
+                </>
               )}
               {srcState?.error && <p className="set-diag set-diag--bad">配置文件解析失败，当前沿用上一次有效配置：{srcState.error}</p>}
               <textarea
@@ -333,14 +379,19 @@ export default function SettingsDrawer({
             <h3 className="set-group__title">音源接入</h3>
             <div className="set-row set-row--stack">
               <div className="set-row__text">
-                <span className="set-row__label">已接入平台</span>
-                <span className="set-row__hint">单曲经统一取链层按音质偏好解析（Solara FLAC / 320K MP3 备用源，均可配置），歌单/歌手/专辑取自网易云。</span>
+                <span className="set-row__label">已接入平台与能力</span>
+                <span className="set-row__hint">
+                  这里是全部已接入的服务（含解析 / 导入能力）。只有标注「搜索」的才是首页可选的搜索源；Solara 只负责单曲直链解析，汽水音乐只支持歌单分享链接导入。单曲按音质偏好经统一取链层解析（Solara FLAC / 320K MP3 备用源，均可配置）。
+                </span>
               </div>
               <ul className="set-list">
                 {platforms.length === 0 && <li className="set-list__item">正在获取…</li>}
                 {platforms.filter((p) => p.connected).map((p) => (
                   <li className="set-list__item" key={p.id}>
-                    <span>{p.name}</span>
+                    <span className="set-list__name">
+                      {p.name}
+                      {p.role && <span className="set-list__role">{p.role}</span>}
+                    </span>
                     <span className={`set-dot${p.connected ? ' set-dot--ok' : ''}`}>
                       {p.connected ? '已接入' : '未接入'}
                     </span>
@@ -355,7 +406,12 @@ export default function SettingsDrawer({
             <div className="set-row set-row--stack">
               <div className="set-row__text">
                 <span className="set-row__label">音源连通性</span>
-                <span className="set-row__hint">真实请求各音乐源（DNS 解析 / 公网连通 / 上游搜索），定位「搜不到歌」是网络还是上游问题。</span>
+                <span className="set-row__hint">
+                  真实请求各音乐源（DNS 解析 / 公网连通 / 上游搜索），定位「搜不到歌」是网络还是上游问题。
+                  覆盖网易云、Solara 曲库跳板、JOOX、QQ 音乐和咪咕音乐。
+                  「Solara 曲库跳板」只负责单曲直链解析（不是搜索源），探活需经公共节点回源，耗时可达 10~17 秒属正常（超时上限 20 秒）。
+                  自检结果只代表「此刻探测请求是否在限时内返回」，已解析并缓存的直链不会因此失效。
+                </span>
               </div>
               <div className="set-row__control">
                 <button type="button" className="set-btn" onClick={runDiag} disabled={diagLoading}>
@@ -374,8 +430,8 @@ export default function SettingsDrawer({
                   <ul className="set-list">
                     {diagRows.map((r) => (
                       <li className="set-list__item" key={r.label}>
-                        <span>{r.label}</span>
-                        <span className={`set-dot${r.ok ? ' set-dot--ok' : ''}`}>{r.detail}</span>
+                        <span title={r.hint}>{r.label}</span>
+                        <span className={`set-dot${r.ok ? ' set-dot--ok' : ''}`} title={r.hint}>{r.detail}</span>
                       </li>
                     ))}
                   </ul>

@@ -25,6 +25,8 @@ interface ResultsProps {
   resolvingId?: string | null;
   /** 单首重试：无音源(404) 或上游故障(503) 时给出行内「重新解析 / 重试」入口 */
   onRetrySong?: (s: Song) => void;
+  /** 搜索结果单曲列表正在后台自动解析（待解析行显示「自动解析中」而非「点击解析」） */
+  autoResolving?: boolean;
 }
 
 const TABS: { key: ResultTab; label: string }[] = [
@@ -38,8 +40,8 @@ export default function Results(props: ResultsProps) {
   const {
     results, loading, error, query, activeTab, onTabChange,
     playingId, downloadingIds, platformName,
-    onPlaySong, onDownloadSong, onDownloadSongs, onOpenPlaylist, onOpenArtist, onOpenAlbum,
-    resolvingId, onRetrySong,
+    onPlaySong, onDownloadSong, onDownloadSongs,     onOpenPlaylist, onOpenArtist, onOpenAlbum,
+    resolvingId, onRetrySong, autoResolving,
   } = props;
 
   const counts = results
@@ -50,6 +52,12 @@ export default function Results(props: ResultsProps) {
         album: results.albums.length,
       }
     : { song: 0, playlist: 0, artist: 0, album: 0 };
+
+  // 本次搜索中「失败且与当前标签相关」的搜索源：如 QQ/咪咕仅提供歌单搜索，
+  // 它们的失败只在歌单标签提示；网易云失败则在所有标签提示。
+  const activeFailures = (results?.sourceStatus || []).filter(
+    (s) => !s.ok && (!s.types || s.types.length === 0 || s.types.includes(activeTab))
+  );
 
   return (
     <section className="results shell" aria-label="搜索结果">
@@ -98,6 +106,18 @@ export default function Results(props: ResultsProps) {
             ))}
           </div>
 
+          {/* 逐源失败提示：某个已勾选的搜索源请求失败（网络不可达/超时）时明确告知，
+              避免用户把「QQ 音乐 0 条」误读为「QQ 真的没有这个歌单」。 */}
+          {activeFailures.length > 0 && (
+            <div className="source-status" role="status">
+              <span className="source-status__title">部分搜索源本次未返回结果：</span>
+              {activeFailures.map((s) => `${s.name}（${s.error || '请求失败'}）`).join('；')}
+              <span className="source-status__hint">
+                其它搜索源结果已正常显示；可稍后重试，或暂时取消勾选该源。
+              </span>
+            </div>
+          )}
+
           {/* 上游故障提示统一由 App 顶部的 .upstream-alert 承担：
               这里原先的「已降级为网易云直连 MP3」文案已失效（该兜底早已移除，
               游客态只会拿到 30s 试听片段），保留会误导用户以为还能听 MP3。 */}
@@ -117,6 +137,7 @@ export default function Results(props: ResultsProps) {
             query={query}
             resolvingId={resolvingId}
             onRetrySong={onRetrySong}
+            autoResolving={autoResolving}
           />
         </>
       )}
@@ -126,8 +147,8 @@ export default function Results(props: ResultsProps) {
 
 function TabBody({
   tab, results, playingId, downloadingIds, platformName,
-  onPlaySong, onDownloadSong, onDownloadSongs, onOpenPlaylist, onOpenArtist, onOpenAlbum, query,
-  resolvingId, onRetrySong,
+  onPlaySong, onDownloadSong, onDownloadSongs, onOpenPlaylist, onOpenArtist, onOpenAlbum,   query,
+  resolvingId, onRetrySong, autoResolving,
 }: {
   tab: ResultTab;
   results: SearchResults;
@@ -143,6 +164,7 @@ function TabBody({
   query: string;
   resolvingId?: string | null;
   onRetrySong?: (s: Song) => void;
+  autoResolving?: boolean;
 }) {
   if (tab === 'song') {
     if (results.songs.length === 0) return <EmptyTab query={query} noun="单曲" degraded={results.degraded} reason={results.reason} />;
@@ -156,6 +178,7 @@ function TabBody({
         onDownloadSongs={onDownloadSongs}
         resolvingId={resolvingId}
         onRetrySong={onRetrySong}
+        autoResolving={autoResolving}
       />
     );
   }
@@ -250,7 +273,7 @@ function EmptyTab({ query, noun, degraded, reason }: { query: string; noun: stri
 
 // 搜索结果「单曲」列表：支持勾选 + 一键下载全部 / 下载选中。
 function SongList({
-  songs, playingId, downloadingIds, onPlaySong, onDownloadSong, onDownloadSongs, resolvingId, onRetrySong,
+  songs, playingId, downloadingIds, onPlaySong, onDownloadSong, onDownloadSongs, resolvingId, onRetrySong, autoResolving,
 }: {
   songs: Song[];
   playingId: string | null;
@@ -260,6 +283,7 @@ function SongList({
   onDownloadSongs: (songs: Song[]) => void;
   resolvingId?: string | null;
   onRetrySong?: (s: Song) => void;
+  autoResolving?: boolean;
 }) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   // 可选 = 尚未确认无音源的曲目：未解析（点击时实时取直链）与已解析的都可勾选、可批量下载；
@@ -313,6 +337,7 @@ function SongList({
             onPlay={() => onPlaySong(s)}
             onDownload={() => onDownloadSong(s)}
             onRetry={onRetrySong ? () => onRetrySong(s) : undefined}
+            autoResolving={autoResolving}
           />
         ))}
       </div>

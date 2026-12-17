@@ -3,7 +3,7 @@ import type { Platform, ResultTab, SearchResults, Song, Playlist, Artist, Album,
 import {
   fetchPlatforms, search, importPlaylist, fetchPlaylistDetail, fetchArtistSongs, fetchAlbumSongs, playUrl, downloadUrl, resolveSongUrl, saveSong, fetchSearchSources, prefetchSongs,
 } from './api';
-import type { ApiError } from './api';
+import type { ApiError, SearchSource } from './api';
 import Nav from './components/Nav';
 import Hero from './components/Hero';
 import Results from './components/Results';
@@ -29,9 +29,9 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ResultTab>('song');
-  const [resultLimit, setResultLimit] = useState<number>(60);
+  const [resultLimit, setResultLimit] = useState<number>(10);
   // 搜索源多选：默认全选；持久化到本机，刷新不丢。仅包含真正可关键词搜索的源。
-  const [searchSources, setSearchSources] = useState<{ id: string; name: string }[]>([]);
+  const [searchSources, setSearchSources] = useState<SearchSource[]>([]);
   const [selectedSources, setSelectedSources] = usePersistentState<string[]>('resonate.searchSources', []);
   // 下载方式：nas = 服务端落盘到挂载目录（部署在 NAS 时文件直接进 NAS）；local = 浏览器本机下载。
   const [downloadMode, setDownloadMode] = usePersistentState<'nas' | 'local'>('resonate.downloadMode', 'nas');
@@ -40,6 +40,9 @@ export default function App() {
   const [qualityPref, setQualityPref] = usePersistentState<QualityPref>('resonate.qualityPref', 'flac');
 
   const [currentSong, setCurrentSong] = useState<Song | null>(null);
+  // 播放栏缩小态：收成右下角迷你胶囊（封面 + 歌名 + 播放/展开/关闭），避免横贯整屏遮挡内容。
+  // 关闭则停止播放并隐藏播放栏（详见 handleClosePlayer），下次点歌会重新出现。
+  const [playerMinimized, setPlayerMinimized] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -57,8 +60,25 @@ export default function App() {
   const tabSeq = useRef(0);
   const drawerTabsRef = useRef<DrawerTab[]>([]);
   useEffect(() => { drawerTabsRef.current = drawerTabs; }, [drawerTabs]);
+  const resultsRef = useRef<SearchResults | null>(null);
+  useEffect(() => { resultsRef.current = results; }, [results]);
   // 抽屉是否展开 = 是否还有打开的标签（驱动主内容左推 / 播放条避让）
   const drawerOpen = drawerTabs.length > 0;
+
+  // —— 详情后台自动解析（歌单 / 歌手 / 专辑 / 导入）——
+  // 详情接口有整体截止，未及解析的曲目会以「待解析」返回；标签打开后自动按低并发补全，
+  // 逐首回写 UI，用户无需再逐条点击「点击解析」。
+  const autoActiveRef = useRef(0); // 当前全局在飞的后台解析数（多标签合计上限）
+  const autoRunningTabsRef = useRef<Set<string>>(new Set());
+  const autoTokenRef = useRef<Map<string, number>>(new Map()); // 同一标签重新加载时作废旧队列
+  const closedTabsRef = useRef<Set<string>>(new Set());
+  const [autoResolvingTabs, setAutoResolvingTabs] = useState<Set<string>>(new Set());
+  const batchResolvingRef = useRef(false); // 批量下载全速解析时，后台队列让路
+
+  // —— 搜索结果「单曲」列表的后台自动解析 ——
+  // 与详情抽屉共用全局并发上限与在飞去重；抽屉打开时让路给抽屉，避免两边同时解析压垮上游。
+  const [searchAutoResolving, setSearchAutoResolving] = useState(false);
+  const searchAutoTokenRef = useRef(0); // 新搜索作废旧队列，避免上一轮的解析写回新列表
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   // 正在解析音源的曲目 id：解析最长可达 20s+，必须给持续可见的反馈，
@@ -76,6 +96,9 @@ export default function App() {
   // 进度持久化节流：最多每 4 秒写一次 localStorage，避免频繁写入
   const lastProgressSaveRef = useRef(0);
   const toastId = useRef(0);
+  // 播放失败的提示去重：同一次失败会同时触发 play() reject 与 <audio> onError，
+  // 用时间窗合并成一条，避免弹两条互相矛盾的提示。
+  const playErrorAtRef = useRef(0);
 
   const platformName = useMemo(() => {
     const map = new Map(platforms.map((p) => [p.id, p.name]));
@@ -99,11 +122,11 @@ export default function App() {
       .catch(() => { /* 拉取失败则用兜底全选 */ });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 播放器出现时为页面底部留出空间
+  // 播放器出现时为页面底部留出空间；缩小态不占底边（除非被迷你胶囊挡住右下角）
   useEffect(() => {
-    document.body.style.paddingBottom = currentSong ? '96px' : '';
+    document.body.style.paddingBottom = currentSong && !playerMinimized ? '96px' : '';
     return () => { document.body.style.paddingBottom = ''; };
-  }, [currentSong]);
+  }, [currentSong, playerMinimized]);
 
   function pushToast(msg: string, tone: Toast['tone'] = 'default', ttlMs = 4000) {
     const id = ++toastId.current;
@@ -115,6 +138,15 @@ export default function App() {
 
   function dismissToast(id: number) {
     setToasts((t) => t.filter((x) => x.id !== id));
+  }
+
+  // 播放失败提示（去重版）：play() reject 与 audio onError 可能在同一故障里先后触发，
+  // 1.5s 窗口内只弹一条，保证用户看到的是一句明确原因。
+  function notifyPlayFailure(msg: string) {
+    const now = Date.now();
+    if (now - playErrorAtRef.current < 1500) return;
+    playErrorAtRef.current = now;
+    pushToast(msg, 'error');
   }
 
   // 上游恢复（任一解析成功）后：撤掉横幅，并把之前被标成 upstream 的行复位成「点击解析」。
@@ -167,11 +199,18 @@ export default function App() {
     }
     setLoading(true);
     setError(null);
+    // 新一轮搜索：作废上一轮搜索结果的后台自动解析队列，避免旧队列把解析结果
+    // 写回新列表（gen 校验会拦住旧队列的写回，但先停掉更省上游请求）。
+    searchAutoTokenRef.current += 1;
+    setSearchAutoResolving(false);
     try {
       const data = await search(q, 'all', resultLimit, selectedSources);
       setResults(data);
       // 预先替用户把最可能被点的几首解析好（后端后台低并发进行，不阻塞搜索渲染）。
       warmUpSongs(data.songs);
+      // 搜索结果单曲同样后台自动解析（逐首回写 UI），无需再逐条点「点击解析」。
+      // 延后一拍：先让本次 setResults 渲染并同步 resultsRef，队列才能读到最新状态。
+      window.setTimeout(() => autoResolveSearch(data.songs), 0);
       const order: ResultTab[] = ['song', 'playlist', 'artist', 'album'];
       const first = order.find((k) =>
         k === 'song' ? data.songs.length
@@ -206,8 +245,9 @@ export default function App() {
             : t
         )
       );
-      // 抽屉里这批曲目就是用户接下来会点的，同样预热前几首。
-      warmUpSongs(detail.songs);
+      // 打开后自动补全剩余「待解析」曲目（不再逐首点击）；登录用户无需操作。
+      // 延后一拍启动：先让本次 setDrawerTabs 渲染并同步 drawerTabsRef，队列才能读到最新歌曲状态。
+      window.setTimeout(() => autoResolveTab(id, detail.songs), 0);
     } catch (e) {
       const msg = e instanceof Error ? e.message : '加载失败';
       // 保留错误原因到标签：抽屉内显示错误态 + 重试按钮。
@@ -232,6 +272,7 @@ export default function App() {
   }
 
   function closeTab(id: string) {
+    closedTabsRef.current.add(id); // 通知后台自动解析队列停止该标签
     setDrawerTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === id);
       const next = prev.filter((t) => t.id !== id);
@@ -244,6 +285,7 @@ export default function App() {
   }
 
   function closeAllTabs() {
+    for (const t of drawerTabsRef.current) closedTabsRef.current.add(t.id);
     setDrawerTabs([]);
     setActiveTabId(null);
   }
@@ -307,26 +349,52 @@ export default function App() {
     );
   }
 
+  // 同一首歌可能同时被「点击播放 / 后台自动解析 / 批量下载」请求：合并为同一个在飞 Promise，
+  // 避免重复打上游（也避免用户与后台同时等两份 10s+）。
+  const inflightResolveRef = useRef(new Map<string, Promise<Song>>());
+
   // 按需解析单曲直链：把 netease id 经 Solara 跳板解析为完整 FLAC。
   // 已解析（format 有值）或已确认失败（resolveFailed）则直接返回，不再打接口。
-  async function resolveSong(song: Song): Promise<Song> {
+  // prefOverride：降级曲目点「重新取无损」时强制用 flac 档重解析（即使全局偏好是 mp3）。
+  async function resolveSong(song: Song, prefOverride?: QualityPref): Promise<Song> {
     if (song.format || song.resolveFailed) return song;
+    const key = `${song.platform}:${song.id}`;
+    const existing = inflightResolveRef.current.get(key);
+    if (existing) return existing;
+    const p = resolveSongInner(song, prefOverride).finally(() => {
+      if (inflightResolveRef.current.get(key) === p) inflightResolveRef.current.delete(key);
+    });
+    inflightResolveRef.current.set(key, p);
+    return p;
+  }
+
+  async function resolveSongInner(song: Song, prefOverride?: QualityPref): Promise<Song> {
     try {
       // 传时长（毫秒→秒）给后端做短片段识别；无时长则后端按无时长处理。
       const durSec = song.duration ? Math.round(song.duration / 1000) : null;
-      const info = await resolveSongUrl(song.id, song.src || 'netease', durSec, qualityPref);
+      const info = await resolveSongUrl(song.id, song.src || 'netease', durSec, prefOverride || qualityPref);
+      // 无损暂时取不到（限流/超时）：后端明确标记 pending，不是「没音源」。
+      // 保持待解析态（不标 resolveFailed），后台队列稍后单发重试即可拿到真 FLAC。
+      if (info && info.pending) {
+        const pending: Song = { ...song, pending: true, resolveFailed: false, resolveError: undefined };
+        mergeSongResolution(pending);
+        return pending;
+      }
       if (!info || !info.url) throw new Error('无可用直链');
       const updated: Song = {
         ...song,
         platform: 'solara',
-        src: 'netease',
+        // 保留原始音源：JOOX 曲目 src='joox'，若写死 netease，缓存过期后再次播放/下载会用
+        // JOOX 加密 id 走 netease 通道而取不到链。来源角标也依赖 fromPlatform 保留 joox。
+        src: song.src || 'netease',
         size: info.size,
         format: info.format,
         br: info.br,
         flac: info.format === 'FLAC',
         provider: info.provider,
         degraded: !!info.degraded,
-        fromPlatform: song.platform || 'netease',
+        fromPlatform: song.fromPlatform || song.platform || 'netease',
+        pending: false,
         resolveError: undefined,
       };
       mergeSongResolution(updated);
@@ -341,19 +409,39 @@ export default function App() {
       if (upstream) {
         setUpstreamDown(true);
         noteUpstreamFailure();
-        const failed: Song = { ...song, resolveError: 'upstream' };
+        const failed: Song = { ...song, pending: false, resolveError: 'upstream' };
         mergeSongResolution(failed);
         return failed;
       }
-      const failed: Song = { ...song, resolveFailed: true, resolveError: 'no_source' };
+      const failed: Song = { ...song, pending: false, resolveFailed: true, resolveError: 'no_source' };
       mergeSongResolution(failed);
       return failed;
     }
   }
 
-  // 单首「重新解析」：清除该曲的失败标记后重新取链（Solara 上游时变，重试常能拿到完整直链）。
+  // 单首「重新解析」/「重新取无损」：
+  //  · 无音源/上游故障曲目：清除失败标记后按当前偏好重新取链（Solara 上游时变，重试常能拿到）。
+  //  · 降级曲目（本有 FLAC、因限流/超时被降级成 MP3）：清除已降级的音源字段，强制用 flac
+  //    档重解析——这样后台队列/点击才能重新拿到无损，而不是守着旧的 MP3。
   async function retrySong(song: Song): Promise<void> {
-    await resolveSong({ ...song, resolveFailed: false, resolveError: undefined });
+    if (song.degraded && song.format) {
+      await resolveSong(
+        {
+          ...song,
+          format: null,
+          size: null,
+          br: null,
+          flac: false,
+          degraded: false,
+          provider: undefined,
+          resolveFailed: false,
+          resolveError: undefined,
+        },
+        'flac'
+      );
+    } else {
+      await resolveSong({ ...song, resolveFailed: false, resolveError: undefined });
+    }
   }
 
   // —— 直链预热 ——
@@ -399,6 +487,159 @@ export default function App() {
     return out;
   }
 
+  // —— 详情后台自动解析队列 ——
+  // 标签详情加载完成后，把「待解析」曲目自动逐首解析完（低并发，避免触发 Solara Cloudflare 限流），
+  // 每解析一首通过 mergeSongResolution 实时更新列表徽标 / 抽屉统计，用户无需逐条点击。
+  const AUTO_RESOLVE_CONC = 2; // 单标签并发
+  const AUTO_RESOLVE_TOTAL = 3; // 多标签合计并发上限
+  function autoResolveTab(tabId: string, songs: Song[]) {
+    // 每次触发生成新代次：同一标签重新加载时，上一轮还在排队的旧队列自动作废
+    const generation = (autoTokenRef.current.get(tabId) || 0) + 1;
+    autoTokenRef.current.set(tabId, generation);
+
+    // 仅自动解析「有网易云 id」的待解析曲目：/api/song/url 按 id 取链，
+    // QQ/咪咕歌单里没有 id 的条目（t0/t1…）按名回查在服务端完成，这里不误标为无源。
+    const autoCapable = (s: Song) => {
+      // 网易云为纯数字 id；JOOX 为加密串（src='joox'），两者都能按自身 id 取链。
+      const hasResolvableId = /^\d+$/.test(String(s.id)) || s.src === 'joox';
+      const knownSource = !s.fromPlatform || s.fromPlatform === 'netease' || s.fromPlatform === 'joox';
+      return hasResolvableId && knownSource;
+    };
+    const pendingIds = songs
+      .filter((s) => !s.format && !s.resolveFailed && s.resolveError !== 'upstream' && autoCapable(s))
+      .map((s) => s.id);
+    if (!pendingIds.length) {
+      // 没有可自动解析的曲目：清掉该标签的运行标记（可能来自上一轮已作废的队列）
+      if (autoRunningTabsRef.current.delete(tabId)) {
+        setAutoResolvingTabs(new Set(autoRunningTabsRef.current));
+      }
+      return;
+    }
+    autoRunningTabsRef.current.add(tabId);
+    setAutoResolvingTabs(new Set(autoRunningTabsRef.current));
+
+    let stopped = false;
+    const alive = () =>
+      !stopped && autoTokenRef.current.get(tabId) === generation && !closedTabsRef.current.has(tabId);
+    // 从最新标签状态取歌：用户可能已手动播放 / 重试，或别的路径已写入结果
+    const snapshot = new Map(songs.map((s) => [s.id, s]));
+    const latestSong = (id: string): Song | undefined => {
+      const tab = drawerTabsRef.current.find((t) => t.id === tabId);
+      // 刚打开时 ref 可能尚未同步（setTimeout 先于 React effect 的极端情况），退回本次快照
+      return tab?.detail?.songs.find((s) => s.id === id) ?? snapshot.get(id);
+    };
+    const queue = pendingIds.slice();
+
+    async function worker() {
+      while (alive()) {
+        const id = queue.shift();
+        if (!id) return;
+        const cur = latestSong(id);
+        if (!cur || cur.format || cur.resolveFailed || cur.resolveError === 'upstream' || !autoCapable(cur)) continue;
+        // 批量下载正在高并发解析时先让路，避免两股请求叠加压垮上游
+        while (batchResolvingRef.current && alive()) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        // 多标签合计并发上限（等待期间仍可被关闭/重载取消）
+        while (autoActiveRef.current >= AUTO_RESOLVE_TOTAL && alive()) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (!alive()) return;
+        autoActiveRef.current += 1;
+        try {
+          const r = await resolveSong(cur);
+          // 上游整体故障（503）：继续跑只会整表标红，停止本标签队列；恢复后可用「重新解析」。
+          if (!r.format && r.resolveError === 'upstream') stopped = true;
+        } finally {
+          autoActiveRef.current -= 1;
+        }
+      }
+    }
+
+    void (async () => {
+      try {
+        await Promise.all(
+          Array.from({ length: Math.min(AUTO_RESOLVE_CONC, queue.length) }, () => worker())
+        );
+      } finally {
+        if (autoTokenRef.current.get(tabId) === generation) {
+          autoRunningTabsRef.current.delete(tabId);
+          setAutoResolvingTabs(new Set(autoRunningTabsRef.current));
+        }
+      }
+    })();
+  }
+
+  // —— 搜索结果「单曲」后台自动解析队列 ——
+  // 与详情抽屉共用全局并发上限、在飞去重（resolveSong 的 inflightRef）与上游暂停逻辑。
+  // 用户一旦打开详情抽屉，搜索结果队列主动让路（抽屉里的歌更可能是接下来要操作的）。
+  const SEARCH_AUTO_CONC = 2;
+  function autoResolveSearch(songs: Song[]) {
+    const generation = ++searchAutoTokenRef.current;
+    const autoCapable = (s: Song) => {
+      // 网易云为纯数字 id；JOOX 为加密串（src='joox'），两者都能按自身 id 取链。
+      const hasResolvableId = /^\d+$/.test(String(s.id)) || s.src === 'joox';
+      const knownSource = !s.fromPlatform || s.fromPlatform === 'netease' || s.fromPlatform === 'joox';
+      return hasResolvableId && knownSource;
+    };
+    const pendingIds = songs
+      .filter((s) => !s.format && !s.resolveFailed && s.resolveError !== 'upstream' && autoCapable(s))
+      .map((s) => s.id);
+    if (!pendingIds.length) {
+      setSearchAutoResolving(false);
+      return;
+    }
+    setSearchAutoResolving(true);
+
+    let stopped = false;
+    const alive = () =>
+      !stopped && searchAutoTokenRef.current === generation;
+    const snapshot = new Map(songs.map((s) => [s.id, s]));
+    // 从最新搜索结果取歌：用户可能已手动播放/重试，或详情解析路径已写入同一首。
+    const latestSong = (id: string): Song | undefined =>
+      resultsRef.current?.songs.find((s) => s.id === id) ?? snapshot.get(id);
+    const queue = pendingIds.slice();
+
+    async function worker() {
+      while (alive()) {
+        const id = queue.shift();
+        if (!id) return;
+        const cur = latestSong(id);
+        if (!cur || cur.format || cur.resolveFailed || cur.resolveError === 'upstream' || !autoCapable(cur)) continue;
+        // 详情抽屉打开时让路：避免搜索结果与抽屉两股后台解析叠加压垮上游。
+        while (drawerTabsRef.current.length > 0 && alive()) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        // 批量下载正在高并发解析时先让路。
+        while (batchResolvingRef.current && alive()) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        // 全局并发上限（等待期间仍可被新一轮搜索作废）。
+        while (autoActiveRef.current >= AUTO_RESOLVE_TOTAL && alive()) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (!alive()) return;
+        autoActiveRef.current += 1;
+        try {
+          const r = await resolveSong(cur);
+          if (!r.format && r.resolveError === 'upstream') stopped = true;
+        } finally {
+          autoActiveRef.current -= 1;
+        }
+      }
+    }
+
+    void (async () => {
+      try {
+        await Promise.all(
+          Array.from({ length: Math.min(SEARCH_AUTO_CONC, queue.length) }, () => worker())
+        );
+      } finally {
+        if (searchAutoTokenRef.current === generation) setSearchAutoResolving(false);
+      }
+    })();
+  }
+
   async function handlePlaySong(song: Song, startAt = 0) {
     const audio = audioRef.current;
     if (!audio) return;
@@ -434,10 +675,21 @@ export default function App() {
     setCurrentTime(startPos);
     setDuration(0);
     audio.src = playUrl(s.platform, s.id, s.src, qualityPref);
+    playErrorAtRef.current = 0; // 新的一首，重置失败提示去重窗口
     // 续播（startAt>0）：不在此立即 play，等 loadedmetadata 后 seek 再播；
     // 从头播放：立即 play。
     if (!pendingSeekRef.current) {
-      audio.play().catch(() => pushToast('播放被浏览器拦截，请再次点击播放。', 'error'));
+      audio.play().catch((err) => {
+        const name = err && err.name;
+        if (name === 'AbortError') return; // 切歌/暂停引起的正常中断
+        // 只有真正的自动播放策略拦截（NotAllowedError）才提示「浏览器拦截」；
+        // 其余（NotSupportedError 等）多是资源加载失败，统一归为「音源加载失败」。
+        notifyPlayFailure(
+          name === 'NotAllowedError'
+            ? '播放被浏览器拦截，请再次点击播放。'
+            : '音源加载失败，请稍后重试'
+        );
+      });
     }
     // 记录播放历史：同一首歌去重后置顶，最多保留 100 条；带续播起点 position。
     const hkey = `${s.platform}-${s.id}`;
@@ -477,6 +729,37 @@ export default function App() {
     if (!audio) return;
     audio.currentTime = seconds;
     setCurrentTime(seconds);
+  }
+
+  // 播放栏缩小 / 还原
+  function handleMinimizePlayer() {
+    setPlayerMinimized(true);
+  }
+  function handleRestorePlayer() {
+    setPlayerMinimized(false);
+  }
+
+  // 关闭播放栏：暂停并清空当前曲目（播放栏随之消失），下次点歌会重新出现。
+  // 关闭前把进度写回播放记录，方便以后从播放记录里续播。
+  function handleClosePlayer() {
+    const audio = audioRef.current;
+    if (audio) audio.pause();
+    if (currentSongRef.current) {
+      const d = duration || audio?.duration || 0;
+      saveHistoryProgress(currentSongRef.current, currentTime, d);
+    }
+    currentSongRef.current = null;
+    setCurrentSong(null);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setPlayerMinimized(false);
+    playErrorAtRef.current = 0;
+    if (audio) {
+      audio.removeAttribute('src');
+      // 清空源后 load() 可能触发 error 事件；onError 会因 currentSongRef 为空而忽略。
+      audio.load();
+    }
   }
 
   // 触发单首下载：生成 /api/download 直链，用隐藏 <a> 点击交给浏览器保存（原生下载，可暂停/重试）。
@@ -550,7 +833,14 @@ export default function App() {
       pushToast(`正在解析 ${toResolve.length} 首音源…`);
       // 下载场景给足预算（90s + 20 并发）：单首上限 6s，20 并发可覆盖整张歌单，
       // 把详情阶段因 6s 截止留下的「待解析」全部补完，不再残留被跳过。
-      const resolved = await resolveManyOnDemand(toResolve, 20, 90000);
+      // 期间让后台自动解析队列暂停，避免双倍请求叠加。
+      batchResolvingRef.current = true;
+      let resolved: Song[];
+      try {
+        resolved = await resolveManyOnDemand(toResolve, 20, 90000);
+      } finally {
+        batchResolvingRef.current = false;
+      }
       const map = new Map(resolved.map((r) => [r.id, r]));
       list = songs.map((s) => {
         if (s.format) return s;
@@ -720,6 +1010,7 @@ export default function App() {
           sources={searchSources}
           selectedSources={selectedSources}
           onToggleSource={handleToggleSource}
+          isShareLink={looksLikeUrl(query)}
         />
 
         <Results
@@ -740,6 +1031,7 @@ export default function App() {
           onOpenAlbum={handleOpenAlbum}
           resolvingId={resolvingId}
           onRetrySong={retrySong}
+          autoResolving={searchAutoResolving}
         />
 
         <Footer />
@@ -752,9 +1044,13 @@ export default function App() {
         duration={duration}
         isDownloading={currentSong != null && downloadingIds.has(currentSong.id)}
         drawerOpen={drawerOpen}
+        minimized={playerMinimized}
         onTogglePlay={handleTogglePlay}
         onSeek={handleSeek}
         onDownload={() => currentSong && handleDownloadSong(currentSong)}
+        onMinimize={handleMinimizePlayer}
+        onRestore={handleRestorePlayer}
+        onClose={handleClosePlayer}
       />
 
       <CollectionDrawer
@@ -772,6 +1068,7 @@ export default function App() {
         onRetryActive={() => { if (activeTabId) void loadTab(activeTabId); }}
         onRetrySong={retrySong}
         resolvingId={resolvingId}
+        autoResolving={autoResolvingTabs.has(activeTabId ?? '')}
       />
 
       {/* 右侧边缘图标栏：下载记录 / 播放记录 / 设置 */}
@@ -860,11 +1157,13 @@ export default function App() {
         // 流本身失败（代理 502 / 直链过期 / 音源被上游回收）时给出明确反馈，
         // 否则播放条会一直停着，看起来像「点了没反应」。
         onError={() => {
+          // 关闭播放栏时清空 src 再 load() 也会触发 error；当前没有曲目时直接忽略。
+          if (!currentSongRef.current) return;
           setIsPlaying(false);
           const code = audioRef.current?.error?.code;
           // MEDIA_ERR_ABORTED(1) 多为切换歌曲时的正常中断，不打扰用户
           if (code === 1) return;
-          pushToast('音频加载失败：音源可能已过期，请重新点击播放重试', 'error');
+          notifyPlayFailure('音源加载失败，请稍后重试');
         }}
         hidden
       />

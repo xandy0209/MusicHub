@@ -11,8 +11,8 @@
 //   ok   → 拿到直链
 //   miss → 上游明确说这首歌没有（该报 404「暂无音源」）
 //   down → 上游服务故障（该报 503「服务暂不可用」，绝不能算成没版权）
-import { solaraAdapter, isSolaraLikelyDown, isSolaraHardDown, solaraEnabled } from './adapters/solara.js';
-import { mp3Resolve } from './adapters/mp3.js';
+import { solaraAdapter, isSolaraLikelyDown, isSolaraHardDown, solaraEnabled, isSolaraTransientRecent, invalidateUrl as invalidateSolaraUrl } from './adapters/solara.js';
+import { mp3Resolve, invalidateMp3Url } from './adapters/mp3.js';
 import { getSourcesConfig } from './sources-config.js';
 
 export function normalizePref(p) {
@@ -37,9 +37,14 @@ async function trySolara(id, src, opts) {
       byUser: opts.byUser,
     });
     if (info && info.url) return { info: { ...info, provider: 'solara' }, status: 'ok' };
-    // solara 的 songUrl 把「上游挂了」和「这首歌没源」都折叠成 null，
-    // 只能借健康标记还原真实性质——否则上游故障又会被报成「暂无音源」。
-    return { info: null, status: isSolaraLikelyDown() || isSolaraHardDown() ? 'down' : 'miss' };
+    // solara 的 songUrl 把「上游故障」「暂时取不到」「这首歌没源」都折叠成 null，
+    // 只能借健康/近因标记还原真实性质——否则就会出两类错判：
+    //   ① 上游挂了却报成「暂无音源」（整屏无版权假象）；
+    //   ② 限流/超时只是「此刻拿不到」，却被当成「这首歌没无损」→ 直接降级 MP3。
+    // 判定优先级：整体故障 down > 近期暂时失败 transient > 确认没源 miss。
+    if (isSolaraLikelyDown() || isSolaraHardDown()) return { info: null, status: 'down' };
+    if (isSolaraTransientRecent()) return { info: null, status: 'transient' };
+    return { info: null, status: 'miss' };
   } catch {
     return { info: null, status: 'down' };
   }
@@ -59,11 +64,16 @@ async function tryMp3(id, opts) {
 
 /**
  * 按偏好顺序取链。
+ * @param opts.deferTransient 无损优先档遇到「暂时取不到」（限流/超时）时，不降级 MP3，
+ *        而是返回 verdict='pending' 留作待解析。由单曲按需解析与歌单批量解析传入；
+ *        播放/下载代理不传（保持 MP3 兜底，保证用户点了就能听）。
  * @returns {{ info: object|null, provider: string|null, degraded: boolean,
- *            failures: Record<string,'ok'|'miss'|'down'>, verdict: 'ok'|'miss'|'down' }}
+ *            failures: Record<string,'ok'|'miss'|'down'|'transient'>,
+ *            verdict: 'ok'|'miss'|'down'|'pending' }}
  */
 export async function resolveSongUrl(id, src, opts = {}) {
   const pref = normalizePref(opts.pref);
+  const deferTransient = opts.deferTransient === true;
   const o = {
     duration: typeof opts.duration === 'number' && opts.duration > 0 ? opts.duration : null,
     timeoutMs: opts.timeoutMs || 22000,
@@ -84,17 +94,36 @@ export async function resolveSongUrl(id, src, opts = {}) {
         verdict: 'ok',
       };
     }
+    // 无损优先 + 严格档：Solara 只是「暂时取不到」或上游故障，绝不能当成
+    // 「这首歌没有无损」去降级 MP3 —— 那正是"明明有 FLAC 却显示 MP3"的根因。
+    // 留作待解析，交给后台低并发队列稍后单发重试（单发实测能拿到 FLAC）。
+    if (p === 'solara' && pref === 'flac' && deferTransient && (r.status === 'transient' || r.status === 'down')) {
+      return {
+        info: null,
+        provider: null,
+        degraded: false,
+        failures,
+        verdict: r.status === 'down' ? 'down' : 'pending',
+      };
+    }
   }
   // 都没成：只要有一家是 down，就当服务不可用；全都明确说没源才判 404。
   // 若配置把所有源都关掉了（一个都没尝试），按「服务不可用」提示用户去检查音源配置。
   const tried = Object.keys(failures).length;
-  const anyDown = Object.values(failures).some((s) => s === 'down');
+  const values = Object.values(failures);
+  const anyDown = values.some((s) => s === 'down');
+  const anyTransient = values.some((s) => s === 'transient');
   return {
     info: null,
     provider: null,
     degraded: false,
     failures,
-    verdict: tried === 0 || anyDown ? 'down' : 'miss',
+    verdict:
+      tried === 0 || anyDown
+        ? 'down'
+        : anyTransient && pref === 'flac' && deferTransient
+        ? 'pending'
+        : 'miss',
   };
 }
 
@@ -102,4 +131,13 @@ export async function resolveSongUrl(id, src, opts = {}) {
 export async function resolveRawUrl(id, src, opts = {}) {
   const r = await resolveSongUrl(id, src, { ...opts, retries: opts.retries ?? 1, timeoutMs: opts.timeoutMs || 20000 });
   return r.info ? r.info.url : null;
+}
+
+/**
+ * 直链失效时清掉两处缓存（Solara 与 MP3），强制后续取链回源拿新签名。
+ * @param src 用于 Solara 缓存键（joox / netease），传 undefined 则按 netease 处理。
+ */
+export function invalidateResolvedUrl(id, src) {
+  try { invalidateSolaraUrl(String(id), src); } catch { /* ignore */ }
+  try { invalidateMp3Url(String(id)); } catch { /* ignore */ }
 }

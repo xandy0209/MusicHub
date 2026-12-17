@@ -2,6 +2,10 @@ export interface Platform {
   id: string;
   name: string;
   connected: boolean;
+  /** 该平台在系统里的角色（如「搜索：歌单」「单曲直链解析」），由后端下发 */
+  role?: string;
+  /** 是否为首页「搜索源」可选项 */
+  searchable?: boolean;
 }
 
 // 音质偏好：flac = 无损优先（FLAC，慢）；mp3 = 标准音质优先（320K MP3，约 1 秒出链）。
@@ -62,6 +66,17 @@ export interface Album {
   count: number;
 }
 
+export interface SourceStatus {
+  id: string;
+  name: string;
+  /** 该源支持的搜索分类（song/playlist/artist/album） */
+  types?: string[];
+  ok: boolean;
+  count: number;
+  /** 失败时的简短原因（如「网络连接失败」「请求超时」） */
+  error?: string;
+}
+
 export interface SearchResults {
   songs: Song[];
   playlists: Playlist[];
@@ -72,6 +87,8 @@ export interface SearchResults {
   reason?: string;
   // 曲库跳板（FLAC 源）暂不可达，已降级为网易云直连（MP3）。
   solaraDown?: boolean;
+  /** 本次搜索各搜索源的逐源结果状态（哪个源失败/0 条一目了然） */
+  sourceStatus?: SourceStatus[];
 }
 
 export interface PlaylistDetail extends Playlist {

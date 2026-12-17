@@ -6,12 +6,12 @@ import { dirname, join } from 'node:path';
 import { existsSync, createWriteStream } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { promises as dnsPromises } from 'node:dns';
-import { adapters, adapterMap, listPlatforms } from './adapters/index.js';
-import { solaraAdapter, resolveFlac, probe as probeSolara, markSolaraUnreachable, isSolaraLikelyDown, isSolaraHardDown, solaraBase, solaraEnabled } from './adapters/solara.js';
+import { adapters, adapterMap, listPlatforms, listSearchSources } from './adapters/index.js';
+import { solaraAdapter, resolveFlac, searchJoox, probe as probeSolara, probeJoox, markSolaraUnreachable, isSolaraLikelyDown, isSolaraHardDown, solaraBase, solaraEnabled } from './adapters/solara.js';
 import { neteaseAdapter, probe as probeNetease, probeDetail as probeNeteaseDetail } from './adapters/netease.js';
-import { playlistImport, isPlaylistUrl, searchPlaylists, synthesizePlaylistUrl, getArtistSongs, getAlbumSongs } from './adapters/playlist-import.js';
+import { playlistImport, isPlaylistUrl, searchPlaylists, searchPlaylistsDetailed, synthesizePlaylistUrl, getArtistSongs, getAlbumSongs, probeQQ, probeMigu } from './adapters/playlist-import.js';
 import { enqueuePrefetch, dropPrefetch, prefetchStats } from './prefetch.js';
-import { resolveSongUrl, resolveRawUrl, normalizePref } from './resolve-url.js';
+import { resolveSongUrl, resolveRawUrl, normalizePref, invalidateResolvedUrl } from './resolve-url.js';
 import { mp3Status, resetMp3State } from './adapters/mp3.js';
 import { sourcesConfigState, saveSourcesConfig, sourceConfigWritable } from './sources-config.js';
 
@@ -77,12 +77,15 @@ app.get('/api/health', async (req, res) => {
   const base = { ok: true, platforms: listPlatforms() };
   if (!req.query.deep) return res.json(base);
 
-  const [dns, internet, netease, neteaseDetail, solara] = await Promise.all([
+  const [dns, internet, netease, neteaseDetail, solara, joox, qq, migu] = await Promise.all([
     Promise.all(DNS_TARGETS.map(async ([host, label]) => ({ host, label, ...(await probeDns(host)) }))),
     probeHttp('https://www.baidu.com'),
     probeNetease(),
     probeNeteaseDetail(), // 歌单详情专用探活：整张歌单元数据（返回体大，可能比搜索慢一个数量级）
     probeSolara(),
+    probeJoox(), // JOOX 独立曲库：真实单曲搜索（真 FLAC 取链仍走 Solara 的 source=joox）
+    probeQQ(), // QQ 音乐：真实歌单搜索（本系统仅作歌单来源）
+    probeMigu(), // 咪咕音乐：真实歌单搜索（本系统仅作歌单来源）
   ]);
 
   const verdict = [];
@@ -100,6 +103,9 @@ app.get('/api/health', async (req, res) => {
     verdict.push(`曲库跳板不可用 → ${solara.error}`);
     markSolaraUnreachable(); // 记下跳板不可用，使后续播放/解析秒走网易云兜底
   }
+  if (!joox.ok) verdict.push(`JOOX 曲库搜索不可用 → ${joox.error}`);
+  if (!qq.ok) verdict.push(`QQ 音乐歌单搜索不可用 → ${qq.error}`);
+  if (!migu.ok) verdict.push(`咪咕音乐歌单搜索不可用 → ${migu.error}`);
 
   res.json({
     ...base,
@@ -108,7 +114,7 @@ app.get('/api/health', async (req, res) => {
       verdict: verdict.length ? verdict : ['全部正常：域名可解析、公网可达、上游搜索能返回结果。'],
       dns,
       internet,
-      adapters: { netease, neteaseDetail, solara },
+      adapters: { netease, neteaseDetail, solara, joox, qq, migu },
     },
   });
 });
@@ -159,14 +165,13 @@ app.put('/api/sources/config', (req, res) => {
 // 可选「搜索源」列表：前端在搜索前据此渲染多选（可复选）。
 // 仅包含真正支持关键词搜索、且能返回可播放 / 可导入结果的源：
 //   - 网易云：单曲 / 歌单 / 歌手 / 专辑 全覆盖（直连 cloudsearch，快且稳）；
+//   - JOOX：单曲（独立曲库，真 FLAC，经 Solara 跳板的 source=joox 取链）；
 //   - QQ / 咪咕：歌单关键词搜索（仅作「歌单来源」），单曲直链统一走 Solara。
-// 汽水无关键词搜索能力、酷狗公开接口不稳、Joox/哔哩哔哩 经 Solara 召回的曲目无法解析为可播放
-// 直链，故不列入。这是「搜索源多选」功能的唯一权威来源，前后端共用同一份 id，避免漂移。
-const SEARCH_SOURCES = [
-  { id: 'netease', name: '网易云' },
-  { id: 'qq', name: 'QQ 音乐' },
-  { id: 'migu', name: '咪咕音乐' },
-];
+// 汽水无关键词搜索能力、酷狗公开接口不稳、哔哩哔哩召回无法解析为可播放直链，故不列入。
+// 这是「搜索源多选」功能的唯一权威来源，前后端共用同一份 id，避免漂移。
+// 搜索源由适配器的能力标记派生（见 adapters/index.js 的 PLATFORM_ROLES.searchable）：
+// 只含真正可关键词搜索的源；Solara（直链解析）与汽水（歌单链接导入）不在其中。
+const SEARCH_SOURCES = listSearchSources();
 const SEARCH_SOURCE_IDS = SEARCH_SOURCES.map((s) => s.id);
 
 // 聚合搜索短缓存（对齐 Solara 2.0 的智能缓存）：
@@ -215,8 +220,8 @@ app.get('/api/search', async (req, res) => {
   }, 15000);
 
   const type = String(req.query.type || 'all');
-  // 搜索结果数量：前端可选 30/60/100/200，默认 60（上游 Solara 单页上限 30，靠多源+翻页突破）。
-  const limit = Math.min(200, Math.max(10, parseInt(String(req.query.limit || ''), 10) || 60));
+  // 搜索结果数量：前端可选 5/10/15/20/25/30/50/100/200，默认 10（上游 Solara 单页上限 30，靠多源+翻页突破）。
+  const limit = Math.min(200, Math.max(5, parseInt(String(req.query.limit || ''), 10) || 10));
 
   // 搜索源多选：sources 为逗号分隔的平台 id（如 netease,qq,joox）；缺省或非法 → 全部源。
   // 这是前端「搜索前选择音乐源」的落地：只召回来被勾选的源，未勾选的完全不打接口。
@@ -257,6 +262,21 @@ app.get('/api/search', async (req, res) => {
       })()
     );
   }
+  // JOOX：独立曲库单曲搜索，真 FLAC。曲目带 src='joox'，取链时由 Solara 的
+  // source=joox 通道解析（绝不能混用网易云 id）。上游限流/超时由 solaraGet 统一退避。
+  if (needSongs && sources.includes('joox')) {
+    tasks.push(
+      (async () => {
+        try {
+          const songs = await searchJoox(q, limit);
+          return { kind: 'joox', data: songs, error: null };
+        } catch (e) {
+          console.error('[search] JOOX 失败:', e.message);
+          return { kind: 'joox', data: [], error: e.message };
+        }
+      })()
+    );
+  }
   if (needPlaylists) {
     const plSources = ['qq', 'migu'].filter((s) => sources.includes(s));
     if (plSources.length) {
@@ -264,11 +284,12 @@ app.get('/api/search', async (req, res) => {
         (async () => {
           try {
             // 网易云歌单已含在上面的 netease 直连里，这里只补 QQ/咪咕/酷狗，避免重复拉取。
-            const data = await searchPlaylists(q, limit, plSources);
-            return { kind: 'playlists', data, error: null };
+            // 用 Detailed 版本拿到逐源状态（失败原因），不再静默当成 0 条。
+            const detail = await searchPlaylistsDetailed(q, limit, plSources);
+            return { kind: 'playlists', data: detail.items, status: detail.status, error: null };
           } catch (e) {
             console.error('[search] 歌单搜索失败:', e.message);
-            return { kind: 'playlists', data: [], error: e.message };
+            return { kind: 'playlists', data: [], status: [], error: e.message };
           }
         })()
       );
@@ -280,21 +301,59 @@ app.get('/api/search', async (req, res) => {
   const settled = await Promise.all(tasks);
   const aggregated = { songs: [], playlists: [], artists: [], albums: [] };
   const upstreamErrors = [];
+  // 逐源状态：告知前端「哪个已勾选的源这次失败了」，避免静默表现为「这个源搜不到」。
+  const sourceStatus = [];
+  const sourceMeta = (id) => SEARCH_SOURCES.find((s) => s.id === id) || { id, name: id, types: [] };
   for (const r of settled) {
     if (r.kind === 'ne') {
       aggregated.songs.push(...(r.data.songs || []));
       aggregated.playlists.push(...(r.data.playlists || []));
       aggregated.artists.push(...(r.data.artists || []));
       aggregated.albums.push(...(r.data.albums || []));
+      const m = sourceMeta('netease');
+      sourceStatus.push({
+        id: 'netease',
+        name: m.name,
+        types: m.types,
+        ok: !r.error,
+        count:
+          (r.data.songs || []).length +
+          (r.data.playlists || []).length +
+          (r.data.artists || []).length +
+          (r.data.albums || []).length,
+        ...(r.error ? { error: String(r.error).slice(0, 80) } : {}),
+      });
       if (r.error) upstreamErrors.push('网易云: ' + r.error);
     } else if (r.kind === 'joox' || r.kind === 'bilibili') {
       aggregated.songs.push(...(r.data || []));
-      if (r.error) upstreamErrors.push((r.kind === 'joox' ? 'Joox' : '哔哩哔哩') + ': ' + r.error);
+      const srcId = r.kind === 'joox' ? 'joox' : 'bilibili';
+      const m = sourceMeta(srcId);
+      sourceStatus.push({
+        id: srcId,
+        name: m.name,
+        types: m.types,
+        ok: !r.error,
+        count: (r.data || []).length,
+        ...(r.error ? { error: String(r.error).slice(0, 80) } : {}),
+      });
+      if (r.error) upstreamErrors.push((r.kind === 'joox' ? 'JOOX' : '哔哩哔哩') + ': ' + r.error);
     } else if (r.kind === 'playlists') {
       aggregated.playlists.push(...(r.data || []));
+      for (const st of r.status || []) {
+        const m = sourceMeta(st.id);
+        sourceStatus.push({
+          id: st.id,
+          name: m.name,
+          types: m.types,
+          ok: !!st.ok,
+          count: st.count || 0,
+          ...(st.error ? { error: String(st.error).slice(0, 80) } : {}),
+        });
+      }
       if (r.error) upstreamErrors.push('歌单搜索: ' + r.error);
     }
   }
+  if (sourceStatus.length) aggregated.sourceStatus = sourceStatus;
 
   // 上游降级提示：所有源都失败/为空时，附上真实错误原因返回给前端，
   // 避免与「真的没搜到结果」混淆（此前此类失败被静默吞掉）。
@@ -330,10 +389,12 @@ app.get('/api/search', async (req, res) => {
     if (!res.headersSent) return res.json({ ...cached.data, cached: true, stale: true });
   }
 
-  // 只缓存「有内容且未降级」的结果；空结果/上游错误不写缓存。
+  // 只缓存「有内容且未降级、且没有源失败」的结果；空结果/上游错误/单源失败不写缓存，
+  // 以免把一次临时失败（如 QQ 网络抖动）锁进 2 分钟缓存里。
   const hasContent =
     aggregated.songs.length + aggregated.playlists.length + aggregated.artists.length + aggregated.albums.length > 0;
-  if (!doResolve && !aggregated.degraded && hasContent) {
+  const hasSourceFailure = sourceStatus.some((s) => !s.ok);
+  if (!doResolve && !aggregated.degraded && hasContent && !hasSourceFailure) {
     searchResultCache.set(searchKey, { data: aggregated, at: Date.now() });
     if (searchResultCache.size > 200) {
       const oldest = searchResultCache.keys().next().value;
@@ -379,16 +440,23 @@ app.get('/api/song/url', async (req, res) => {
     const { info, provider, degraded, verdict } = await resolveSongUrl(
       String(id),
       src ? String(src) : undefined,
-      { pref, duration: durNum, timeoutMs: 22000, retries: 1, byUser: true }
+      // deferTransient：无损优先档遇到限流/超时时留作「待解析」而非降级 MP3。
+      // 播放/下载代理走 resolveRawUrl，不传此开关，仍会降级 MP3 兜底（见下方 /api/play）。
+      { pref, duration: durNum, timeoutMs: 22000, retries: 1, byUser: true, deferTransient: true }
     );
     if (!info || !info.url) {
-      // verdict 由 resolve-url.js 判定：down=上游故障，miss=这首歌确实没有。
-      // 上游挂了报 503，绝不能报成「暂无音源」，否则用户会以为整屏歌都没版权。
+      // verdict 由 resolve-url.js 判定：
+      //   down    = 上游故障 → 503，绝不能报成「暂无音源」（整屏无版权假象）；
+      //   pending = 无损暂时取不到（限流/超时），不是没无损 → 200 + pending 标记，前端留作待解析；
+      //   miss    = 这首歌确实没有直链 → 404。
       if (verdict === 'down') {
         return res.status(503).json({
           error: '音源解析服务暂时不可用，请稍后重试',
           code: 'UPSTREAM_UNAVAILABLE',
         });
+      }
+      if (verdict === 'pending') {
+        return res.json({ pending: true, url: null, format: null, size: null, br: null });
       }
       return res.status(404).json({ error: '未获取到直链（可能无版权或需登录）' });
     }
@@ -644,21 +712,29 @@ app.get('/api/cover', async (req, res) => {
 
 async function pipeMedia(req, res, asAttachment) {
   const { platform, id, src, pref } = req.query;
+  const idStr = String(id);
+  const srcStr = src ? String(src) : undefined;
   const title = String(req.query.title || 'audio');
   const adapter = adapterMap[String(platform)];
   if (!adapter || !adapter.connected) return res.status(404).json({ error: '平台未接入' });
-  let url;
-  let verdict = 'miss';
-  try {
+
+  // 取链函数：首次取链与「直链失效后重取」共用同一套口径。
+  const acquireUrl = async () => {
     // 关键：netease 自身直链仅为试听片段，一律改走统一取链层（Solara FLAC / 标准音质 MP3 按偏好与降级）。
     // 与 /api/song/url 共用同一套 pref 语义，保证「前端解析到的档位」=「播放实际用的档位」。
     if (platform === 'netease') {
-      const r = await resolveSongUrl(String(id), src ? String(src) : 'netease', { pref, timeoutMs: 20000, retries: 1 });
-      url = r.info ? r.info.url : null;
-      verdict = r.verdict;
-    } else {
-      url = await adapter.rawUrl(String(id), src ? String(src) : undefined);
+      const r = await resolveSongUrl(idStr, srcStr || 'netease', { pref, timeoutMs: 20000, retries: 1 });
+      return { url: r.info ? r.info.url : null, verdict: r.verdict };
     }
+    return { url: await adapter.rawUrl(idStr, srcStr), verdict: 'miss' };
+  };
+
+  let url = null;
+  let verdict = 'miss';
+  try {
+    const first = await acquireUrl();
+    url = first.url;
+    verdict = first.verdict;
   } catch {
     url = null;
   }
@@ -679,7 +755,24 @@ async function pipeMedia(req, res, asAttachment) {
       'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
     };
     if (range) fwdHeaders['Range'] = range;
-    const upstream = await fetch(url, { headers: fwdHeaders });
+
+    // 直链失效（签名过期/被上游回收）时上游回 403/404/410，取流失败时也可能回 502。
+    // 不能直接把 502 丢给播放器——缓存里还是那条废链，用户重点播放也拿不到新签名。
+    // 所以检测到这些状态时清缓存、重取一次直链并重试一次（仅一次，避免死循环）。
+    const DEAD_LINK_STATUS = [403, 404, 410, 502];
+    let upstream = await fetch(url, { headers: fwdHeaders });
+    if (DEAD_LINK_STATUS.includes(upstream.status)) {
+      try { await upstream.body?.cancel(); } catch { /* ignore */ }
+      invalidateResolvedUrl(idStr, srcStr);
+      try {
+        const again = await acquireUrl();
+        verdict = again.verdict;
+        if (again.url && again.url !== url) {
+          url = again.url;
+          upstream = await fetch(url, { headers: fwdHeaders });
+        }
+      } catch { /* 重取失败：保留首次响应，按下方 502 处理 */ }
+    }
     if (!upstream.ok && upstream.status !== 206) {
       return res.status(502).json({ error: `上游返回 ${upstream.status}` });
     }

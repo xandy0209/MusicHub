@@ -317,3 +317,12 @@ export function resetMp3State() {
   breakers.clear();
   cache.clear();
 }
+
+// 按曲清除 MP3 直链缓存与在飞请求（播放代理检测到直链失效时调用，强制重取）。
+export function invalidateMp3Url(id) {
+  const key = String(id);
+  cache.delete(key);
+  for (const k of Array.from(inflight.keys())) {
+    if (k === key || k.startsWith(key + ':')) inflight.delete(k);
+  }
+}

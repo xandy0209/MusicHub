@@ -12,7 +12,7 @@
 
 import { neteaseAdapter } from './netease.js';
 import { parseQishuiShareUrl } from './qishui.js';
-import { resolveByName, solaraAdapter, isSolaraLikelyDown, isSolaraHardDown } from './solara.js';
+import { resolveByName, solaraAdapter, isSolaraLikelyDown, isSolaraHardDown, isSolaraRateLimitedRecent } from './solara.js';
 import { resolveSongUrl, normalizePref } from '../resolve-url.js';
 
 const UA =
@@ -140,7 +140,12 @@ async function parseNetease(url) {
     owner: detail.owner || '—',
     cover: detail.cover || '',
     count: detail.count || (detail.songs || []).length,
+    // ⚠️ 必须保留网易云歌曲 id + platform：resolveFlacTracks 靠它按 id 直接取链。
+    // 这里曾漏传 id，导致歌单导入全部退化成「按歌名回查」（搜索 + 取链两步、慢且易错配），
+    // 30 首歌在 20s 截止内大量失败被标成「暂无音源」（实际按 id 直取大多有源）。
     tracks: (detail.songs || []).map((s) => ({
+      id: s.id != null ? String(s.id) : undefined,
+      platform: s.platform || 'netease',
       title: s.title,
       artist: s.artist,
       album: s.album,
@@ -397,15 +402,14 @@ async function qqSearchPlaylists(keywords, limit = 30) {
   const url =
     'https://c.y.qq.com/soso/fcgi-bin/client_music_search_songlist?remoteplace=txt.yqq.playlist' +
     '&page_no=0&num_per_page=' + limit + '&query=' + encodeURIComponent(keywords);
-  let txt;
-  try {
-    txt = await fetchText(url, { Referer: 'https://y.qq.com/' }, 6000);
-  } catch (e) { return []; }
+  // 失败必须向上抛：此前 catch 后静默返回 []，前端看起来像「QQ 搜不到歌单」，
+  // 实际是 TLS/网络失败，无法区分。现在由 searchPlaylistsDetailed 汇总为逐源状态。
+  const txt = await fetchText(url, { Referer: 'https://y.qq.com/' }, 6000);
   // 剥掉 JSONP 外壳：MusicJsonCallback({...})
   const m = txt.match(/^\s*MusicJsonCallback\(([\s\S]*)\)\s*;?\s*$/);
   const jsonStr = m ? m[1] : txt;
   let data;
-  try { data = JSON.parse(jsonStr); } catch { return []; }
+  try { data = JSON.parse(jsonStr); } catch { throw new Error('返回数据格式异常'); }
   const list = (data && data.data && data.data.list) || [];
   return list
     .map((d) => ({
@@ -446,53 +450,104 @@ async function kgSearchPlaylists(keywords, limit = 30) {
 
 async function miguSearchPlaylists(keywords, limit = 30) {
   // 咪咕歌单搜索：search_all.do + searchSwitch 仅开 songlist（无需签名，带 channel 即可）。
+  // 失败向上抛（同 QQ），由上层汇总为逐源状态而不是静默当作「没搜到」。
+  const data = await fetchMiguJson(
+    'https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do',
+    {
+      text: keywords,
+      pageNo: '1',
+      pageSize: String(limit),
+      searchSwitch: '{"song":0,"album":0,"singer":0,"songlist":1,"mv":0,"lyric":0}',
+    },
+    // 关键词歌单搜索属次要信息，收紧为 5s/不重试（默认 12s×3 最坏可达 36s+，会拖垮整次搜索）
+    { timeout: 5000, retries: 1 }
+  );
+  const sl = (data && data.songListResultData) || {};
+  const list = sl.result || [];
+  return list
+    .map((d) => ({
+      id: String(d.id || ''),
+      platform: 'migu',
+      name: d.name || '',
+      cover: d.musicListPicUrl || '',
+      owner: '',
+      count: Number(d.musicNum || 0),
+      description: '',
+    }))
+    .filter((p) => p.id);
+}
+
+// —— 连接自检探活（QQ 音乐 / 咪咕音乐）——
+// 二者在本系统里只作为「歌单来源」（单曲直链统一走 Solara），故探活直接复用它俩
+// 真实使用的歌单搜索接口：能返回 ≥1 条歌单才算通，0 条说明接口变更 / 被风控。
+export async function probeQQ() {
+  const t0 = Date.now();
   try {
-    const data = await fetchMiguJson(
-      'https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do',
-      {
-        text: keywords,
-        pageNo: '1',
-        pageSize: String(limit),
-        searchSwitch: '{"song":0,"album":0,"singer":0,"songlist":1,"mv":0,"lyric":0}',
-      },
-      // 关键词歌单搜索属次要信息，收紧为 5s/不重试（默认 12s×3 最坏可达 36s+，会拖垮整次搜索）
-      { timeout: 5000, retries: 1 }
-    );
-    const sl = (data && data.songListResultData) || {};
-    const list = sl.result || [];
-    return list
-      .map((d) => ({
-        id: String(d.id || ''),
-        platform: 'migu',
-        name: d.name || '',
-        cover: d.musicListPicUrl || '',
-        owner: '',
-        count: Number(d.musicNum || 0),
-        description: '',
-      }))
-      .filter((p) => p.id);
-  } catch {
-    return [];
+    const list = await qqSearchPlaylists('周杰伦', 1);
+    const ms = Date.now() - t0;
+    if (list.length > 0) return { ok: true, ms, sample: list.length, error: null };
+    return { ok: false, ms, sample: 0, error: '请求已到达上游但返回 0 条歌单（可能接口变更 / 被风控）' };
+  } catch (e) {
+    return { ok: false, ms: Date.now() - t0, error: friendlySearchError(e) };
   }
+}
+
+export async function probeMigu() {
+  const t0 = Date.now();
+  try {
+    const list = await miguSearchPlaylists('周杰伦', 1);
+    const ms = Date.now() - t0;
+    if (list.length > 0) return { ok: true, ms, sample: list.length, error: null };
+    return { ok: false, ms, sample: 0, error: '请求已到达上游但返回 0 条歌单（可能接口变更 / 被风控）' };
+  } catch (e) {
+    return { ok: false, ms: Date.now() - t0, error: friendlySearchError(e) };
+  }
+}
+
+// 把底层网络/超时错误转成用户能看懂的简短原因（避免只显示 "fetch failed"）。
+function friendlySearchError(e) {
+  const msg = String((e && e.message) || e || '');
+  const cause = e && e.cause && (e.cause.code || e.cause.message);
+  const all = `${msg} ${cause || ''}`;
+  if (/abort|timeout|timed out/i.test(all)) return '请求超时';
+  if (/ssl|tls|econnreset|econnrefused|socket|fetch failed|network/i.test(all)) return '网络连接失败';
+  if (/HTTP \d+/.test(msg)) return msg;
+  return msg ? msg.slice(0, 60) : '请求失败';
 }
 
 // sources：可选，指定只搜哪些平台的歌单（如 ['qq','migu']）。
 // 缺省（null/undefined）仍跑全部，保持向后兼容（如分享链接导入等其它调用方）。
 // 注意：网易云的歌单由 index.js 的 netease 直连搜索统一负责，这里只在 sources 显式包含
 // 'netease' 时才重复补一次（去重由上层 dedupeById 兜底），避免与单曲搜索重复触发。
-export async function searchPlaylists(keywords, limit = 60, sources = null) {
-  const tasks = [];
-  if (!sources || sources.includes('netease')) tasks.push(neteaseSearchPlaylists(keywords, limit));
-  if (!sources || sources.includes('qq')) tasks.push(qqSearchPlaylists(keywords, limit));
-  if (!sources || sources.includes('kugou')) tasks.push(kgSearchPlaylists(keywords, limit));
-  if (!sources || sources.includes('migu')) tasks.push(miguSearchPlaylists(keywords, limit));
-  if (!tasks.length) return [];
-  const settled = await Promise.allSettled(tasks);
+// 返回 { items, status }：status 为逐源结果（ok / count / error），供 /api/search 告知
+// 「某个已勾选的源其实失败了」，而不是让它静默表现为 0 条结果。
+export async function searchPlaylistsDetailed(keywords, limit = 60, sources = null) {
+  const defs = [];
+  if (!sources || sources.includes('netease')) defs.push({ id: 'netease', fn: neteaseSearchPlaylists });
+  if (!sources || sources.includes('qq')) defs.push({ id: 'qq', fn: qqSearchPlaylists });
+  if (!sources || sources.includes('kugou')) defs.push({ id: 'kugou', fn: kgSearchPlaylists });
+  if (!sources || sources.includes('migu')) defs.push({ id: 'migu', fn: miguSearchPlaylists });
+  if (!defs.length) return { items: [], status: [] };
+  const settled = await Promise.allSettled(defs.map((d) => d.fn(keywords, limit)));
   const out = [];
-  for (const s of settled) {
-    if (s.status === 'fulfilled' && Array.isArray(s.value)) out.push(...s.value);
-  }
-  return dedupePlaylistById(out);
+  const status = [];
+  settled.forEach((s, i) => {
+    const id = defs[i].id;
+    if (s.status === 'fulfilled' && Array.isArray(s.value)) {
+      out.push(...s.value);
+      status.push({ id, ok: true, count: s.value.length });
+    } else {
+      const err = s.status === 'rejected' ? friendlySearchError(s.reason) : '返回数据异常';
+      console.error(`[search] 歌单源 ${id} 失败:`, err, s.status === 'rejected' ? s.reason : '');
+      status.push({ id, ok: false, count: 0, error: err });
+    }
+  });
+  return { items: dedupePlaylistById(out), status };
+}
+
+export async function searchPlaylists(keywords, limit = 60, sources = null) {
+  const { items } = await searchPlaylistsDetailed(keywords, limit, sources);
+  return items;
 }
 
 // 由「平台 + 歌单 id」合成对应的分享地址，便于复用 importPlaylist 的解析链路。
@@ -531,51 +586,23 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
   // 与「已尝试但确认无源」（上游限流 / 曲库未收录）。
   const attempted = new Set();
 
-  // —— 预筛：曲目自带网易云 id 时，先用「一次批量请求」问清哪些 id 真的有音源 ——
-  // 大列表（如歌手热门 50~100 首）里常有大量「已下架 / 需 VIP」的曲目，
-  // 若不预筛就会对它们逐个打 Solara（每次还要再回退一次网易云），
-  // 白白多打上百次请求、拖慢到几十秒，最后仍是无源。
-  // 预筛后：有音源的先拿 MP3 保底，再并发尝试用 Solara 升到 FLAC；
-  //         无音源的直接跳过（只对它们做一次按名回查兜底）。
-  const neMap = new Map();
-  const idIdx = [];
-  for (let i = 0; i < pool.length; i++) {
-    const t = pool[i];
-    if (t && t.id && t.platform === 'netease') idIdx.push(i);
-  }
-  if (idIdx.length) {
-    try {
-      // 预筛本身也设短超时（一次批量请求）：避免它单独把详情总时长拖长。
-      const m = await Promise.race([
-        neteaseAdapter.songUrls(idIdx.map((i) => String(pool[i].id))),
-        new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
-      ]);
-      if (m && typeof m.forEach === 'function') m.forEach((v, k) => neMap.set(String(k), v));
-    } catch {
-      /* 预筛失败不影响主流程，退化为逐个解析 */
-    }
-  }
-
   // 单首解析：返回 {id,size,format,br,flac,provider}（或 null）。
+  // 说明（2026-12-17）：这里不再先做「网易云批量直链预筛」。预筛依据网易云官方接口，
+  // 会把 VIP / 需登录曲目判成「无直链」并改走 resolveByName 按名回查（先搜索再取链，
+  // 慢且容易错配），但实测这些曲目用 id 直接交给统一取链层，Solara / 320K 备用源大多能取到。
+  // 现在：有网易云 id 就按 id 走统一取链层，取不到再按名回查兜底。
   async function resolveOne(t) {
     try {
       if (t.id && t.platform === 'netease') {
-        // ⚠️ 「网易云预筛」只在无损优先时用：它依据网易云自身接口判断是否有直链，
-        // 会把 VIP/需登录曲目判成「无音源」直接跳过。但 320K 备用源恰恰能取到这些歌
-        // （实测 2026-12-16：周杰伦整张歌单预筛几乎全负，备用源能正常出链）。
-        // 标准音质优先时不做预筛，直接交给统一取链层（mp3 源单次仅 ~0.7s，浪费也小）。
-        if (prefNorm === 'flac') {
-          const ne = neMap.get(String(t.id));
-          if (ne && !ne.url) {
-            const alt = await resolveByName(t.title, t.artist, 'flac');
-            return alt && alt.id ? alt : null;
-          }
-        }
         // 走统一取链层（按偏好 Solara FLAC / 标准音质 MP3；Solara 挂了自动降级）。
+        // deferTransient：无损优先档若只是「暂时取不到」（限流/超时），不让统一层
+        // 直接降级 MP3 —— 那正是"明明有 FLAC 却显示 MP3"的根因。此处返回 null 留作
+        // 待解析，由前端后台队列单发低并发重试（单发不易触发限流，实测能拿到 FLAC）。
         const res = await resolveSongUrl(String(t.id), 'netease', {
           pref: prefNorm,
           duration: t.duration ? t.duration / 1000 : null,
           timeoutMs: prefNorm === 'mp3' ? 8000 : 15000,
+          deferTransient: true,
         });
         const info = res.info;
         if (info && info.url) {
@@ -589,11 +616,14 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
             degraded: !!res.degraded,
           };
         }
+        // 无损优先，但统一层判定为「暂时取不到 / 上游故障」而非「真没源」：
+        // 不再按名回查（限流期内按名回查只会更慢、更易再次撞限流），直接留作待解析。
+        if (res.verdict === 'pending' || res.verdict === 'down') return null;
         // 标准音质优先：备用源 miss 不代表这首歌没音源（Solara 可能还有 FLAC），
         // 不再做按名回查（慢且同样只走 mp3），留作「待解析」，用户点击时再按完整链路
         // （mp3 → Solara 兜底）按需解析。
         if (prefNorm === 'mp3') return null;
-        // 无损优先：改按「歌名 + 歌手」回查一次兜底（仍走 Solara 取链），
+        // 无损优先且确认是 miss（真没源）：按「歌名 + 歌手」回查一次兜底，
         // 绝不返回预筛里的网易云直连 MP3 —— 那对无版权歌曲只是 30 秒试听片段。
         const alt = await resolveByName(t.title, t.artist, 'flac');
         if (alt && alt.id) return alt;
@@ -629,6 +659,14 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
     };
   }
 
+  // 无损优先档：本批若命中过限流，降级 MP3 的结果不可信——很可能本该是 FLAC，
+  // 只是被限流误判成"没无损"（2026-12-17 实测：5 首 MP3 其实全都有 FLAC）。
+  // 这种情况不固化为最终结果，留作待解析交给前端后台队列单发低并发重试。
+  // 用户自选「标准音质(mp3)」档不受影响——MP3 就是用户要的档位，不是降级。
+  function untrustworthyDowngrade(r) {
+    return !!(r && prefNorm === 'flac' && r.format === 'MP3' && isSolaraRateLimitedRecent());
+  }
+
   // 解析阶段（第一阶段并发 + 第二阶段补漏）与「硬截止」赛跑：
   // 即便到点时仍有请求在飞，也立即收手返回，保证详情总时长有明确上界，
   // 不会因个别慢请求（网易云接口硬超时 10s）把外网反代拖超时。
@@ -638,7 +676,9 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
     // 因此这里用 6 路；漏掉的部分交给第二阶段补。
     let idx = 0;
     // 实测（2026-12-16）：12 路并发时 Solara 只能成 6 首，且大量请求拖到超时；
-    // 6 路并发时单首成功率明显更高。故 6 路，20s 窗口内跑完首轮、次轮尽量补。
+    // 6 路并发时单首成功率明显更高。
+    // 实测（2026-12-17）：Solara 上游 Cloudflare 会对突发请求限流（返回 error code: 1015）；
+    // 限流识别与让路重试已在 solara.js 内处理（不计硬故障、短让路窗口），并发维持 6 路。
     // 标准音质（mp3 备用源）单次仅 ~0.7s 且实测 12 路并发不限流，故放宽到 8 路。
     const CONC = prefNorm === 'mp3' ? 8 : 6;
     async function runner() {
@@ -647,7 +687,9 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
         const cur = idx++;
         const r = await resolveOne(pool[cur]);
         attempted.add(pool[cur]); // 标记「已完成尝试」，用于区分待解析 / 确认无源
-        if (r) out[cur] = hit(pool[cur], r);
+        // 限流期降级出来的 MP3 不固化：留作待解析（out 保持空 → 收尾按 pending 处理），
+        // 让后台队列稍后单发重取 FLAC。
+        if (r && !untrustworthyDowngrade(r)) out[cur] = hit(pool[cur], r);
       }
     }
     await Promise.all(Array.from({ length: Math.min(CONC, pool.length || 1) }, () => runner()));
@@ -666,7 +708,7 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
           await new Promise((r) => setTimeout(r, 150 + Math.floor(Math.random() * 200)));
           const r = await resolveOne(pool[cur]);
           attempted.add(pool[cur]);
-          if (r) out[cur] = hit(pool[cur], r);
+          if (r && !untrustworthyDowngrade(r)) out[cur] = hit(pool[cur], r);
         }
       }
       await Promise.all(Array.from({ length: Math.min(2, failed.length) }, () => retryRunner()));
@@ -685,12 +727,15 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
   //   · 上游整体故障：整表都没解析出来是服务挂了，绝不能标成「暂无音源」——
   //     否则 160 首歌会一起变成「无版权」，用户会误以为曲库全废（2026-12-16 实测）。
   const upstreamDown = isSolaraLikelyDown() || isSolaraHardDown();
+  // 本批如果碰到过 Solara 的 Cloudflare 限流（error code: 1015），miss 结果不可信：
+  // 实测被限流的歌等十几秒后单发就能拿到 FLAC，不能标成「暂无音源」，留作待解析。
+  const rateLimited = isSolaraRateLimitedRecent(30000);
   for (let i = 0; i < pool.length; i++) {
     if (out[i]) continue;
     const t = pool[i];
     // 标准音质优先时，批量阶段 mp3 源 miss 不判定为「无音源」（Solara 可能有），
     // 统一留作待解析，点击时再按完整链路（mp3 → Solara）兜底；避免把可播曲目显示成「暂无音源」。
-    const pending = !attempted.has(t) || prefNorm === 'mp3';
+    const pending = !attempted.has(t) || prefNorm === 'mp3' || rateLimited;
     out[i] = {
       id: String(t.id || `t${i}`),
       platform: 'solara',
