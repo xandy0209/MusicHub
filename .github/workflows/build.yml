@@ -45,7 +45,7 @@ jobs:
         with:
           images: |
             ghcr.io/xandy0209/musichub
-            crpi-279qcm9u4zya3ofn.cn-hangzhou.personal.cr.aliyuncs.com/xandy0416/resonate
+            crpi-279qcm9u4zya3ofn.cn-hangzhou.personal.cr.aliyuncs.com/xandy0416/musichub
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
