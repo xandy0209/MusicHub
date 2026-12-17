@@ -44,7 +44,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: |
-            ghcr.io/xandy0209/resonate
+            ghcr.io/xandy0209/musichub
             crpi-279qcm9u4zya3ofn.cn-hangzhou.personal.cr.aliyuncs.com/xandy0416/resonate
           tags: |
             type=ref,event=branch
