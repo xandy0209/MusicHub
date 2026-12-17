@@ -46,9 +46,9 @@ export default function Hero({
   const hasText = query.trim().length > 0;
   return (
     <header className="hero shell">
-      <h1 className="hero__display">你的音乐收藏，一处汇聚。</h1>
+      <h1 className="hero__display">搜遍多平台，畅听与保存。</h1>
       <p className="hero__sub">
-        输入歌曲、歌单、歌手或专辑名称，自动跨平台聚合搜索；也可粘贴任意平台的歌单分享地址，一键导入并解析为可播放音源。
+        输入歌曲、歌单、歌手或专辑名称，跨搜索源聚合检索；单曲无损优先解析，支持歌单链接导入与批量下载到 NAS 或本机。
       </p>
 
       <div className="search">
@@ -70,11 +70,11 @@ export default function Hero({
           />
           <button
             type="submit"
-            className="search__submit"
+            className={`search__submit${loading ? ' search__submit--loading' : ''}`}
             disabled={loading || !query.trim()}
           >
-            {loading ? <span className="spinner" /> : <SearchIcon />}
-            {isShareLink ? '导入' : '搜索'}
+            {loading ? <span className="spinner" aria-hidden="true" /> : <SearchIcon />}
+            {loading ? (isShareLink ? '导入中…' : '搜索中…') : isShareLink ? '导入' : '搜索'}
           </button>
         </form>
 

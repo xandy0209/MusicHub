@@ -60,13 +60,13 @@ export default function Results(props: ResultsProps) {
   );
 
   return (
-    <section className="results shell" aria-label="搜索结果">
+    <section className="results shell" aria-label="搜索结果" aria-busy={loading}>
       {!results && !loading && !error && (
         <div className="empty empty--intro">
           <p className="empty__title">开始你的第一次搜索</p>
           <p className="empty__hint">
-            在上方输入歌曲、歌单、歌手或专辑名称，自动跨平台聚合搜索（高音质）。
-            也可以直接粘贴任意平台的歌单分享地址一键导入。
+            在上方输入歌曲、歌单、歌手或专辑名称，在已勾选的搜索源中聚合检索（无损优先）。
+            也可以粘贴网易云 / QQ 音乐 / 汽水等歌单分享链接一键导入。
           </p>
         </div>
       )}
@@ -80,6 +80,14 @@ export default function Results(props: ResultsProps) {
 
       {loading && (
         <div>
+          <div className="loading-state" role="status" aria-live="polite">
+            <span className="spinner" aria-hidden="true" />
+            <div className="loading-state__text">
+              <p className="loading-state__title">正在搜索音乐源…</p>
+              <p className="loading-state__sub">正在并发查询已勾选的搜索源，结果返回后自动展示</p>
+            </div>
+          </div>
+          <div className="loading-progress" aria-hidden="true"><span /></div>
           <div className="tabs" aria-hidden>
             {TABS.map((t) => (
               <span key={t.key} className="tab" aria-selected="false">{t.label}</span>

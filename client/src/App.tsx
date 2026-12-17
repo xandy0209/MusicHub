@@ -64,6 +64,16 @@ export default function App() {
   useEffect(() => { resultsRef.current = results; }, [results]);
   // 抽屉是否展开 = 是否还有打开的标签（驱动主内容左推 / 播放条避让）
   const drawerOpen = drawerTabs.length > 0;
+  // 抽屉收起态：只保留右侧窄轨道（展开按钮 + 标签封面），主内容与播放条只让出窄轨道宽度。
+  const [drawerCollapsed, setDrawerCollapsed] = useState(false);
+  // 抽屉关闭（无标签）时复位为展开态，下次打开默认完整显示。
+  useEffect(() => { if (!drawerOpen) setDrawerCollapsed(false); }, [drawerOpen]);
+  // 通过 body class 让主内容 / 顶部 LOGO / 播放条 / 右侧图标栏的避让位置同步跟随抽屉状态。
+  useEffect(() => {
+    document.body.classList.toggle('drawer-open', drawerOpen);
+    document.body.classList.toggle('drawer-collapsed', drawerOpen && drawerCollapsed);
+    return () => { document.body.classList.remove('drawer-open', 'drawer-collapsed'); };
+  }, [drawerOpen, drawerCollapsed]);
 
   // —— 详情后台自动解析（歌单 / 歌手 / 专辑 / 导入）——
   // 详情接口有整体截止，未及解析的曲目会以「待解析」返回；标签打开后自动按低并发补全，
@@ -262,12 +272,14 @@ export default function App() {
     const existing = drawerTabs.find((t) => t.key === key);
     if (existing) {
       setActiveTabId(existing.id);
+      setDrawerCollapsed(false);
       return;
     }
     const id = `tab-${++tabSeq.current}`;
     const tab: DrawerTab = { id, kind, key, title, cover: undefined, loading: true, detail: null, loader };
     setDrawerTabs((prev) => [...prev, tab]);
     setActiveTabId(id);
+    setDrawerCollapsed(false);
     void loadTab(id, loader);
   }
 
@@ -1055,6 +1067,8 @@ export default function App() {
 
       <CollectionDrawer
         open={drawerOpen}
+        collapsed={drawerCollapsed}
+        onToggleCollapse={() => setDrawerCollapsed((c) => !c)}
         tabs={drawerTabs}
         activeTabId={activeTabId}
         playingId={currentSong?.id ?? null}

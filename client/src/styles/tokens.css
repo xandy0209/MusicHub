@@ -41,7 +41,7 @@
   --space-xl:  2.5rem;
   --space-2xl: 4rem;
   --space-3xl: 6rem;
-  --nav-offset: 20px;          /* 顶部「聚合音乐」卡片相对原来位置再下移的量 */
+  --nav-offset: 20px;          /* 顶部「聚音 · MusicHub」卡片相对原来位置再下移的量 */
   --hero-top-gap: 50px;        /* 顶部卡片与下方 Hero 区的间距（用户指定） */
 
   /* ── 字号（1.25 比例） ── */
@@ -79,6 +79,8 @@
 
   /* 抽屉面板宽度（歌单详情等右侧栏），播放条避让时复用同一变量保持同步 */
   --drawer-width: min(500px, 94vw);
+  /* 抽屉收起态：仅保留窄轨道（展开按钮 + 标签封面），避让宽度同步收窄 */
+  --drawer-collapsed-width: 56px;
 
   /* ── 描边 / 版心 ── */
   --rule-hair: 1px;

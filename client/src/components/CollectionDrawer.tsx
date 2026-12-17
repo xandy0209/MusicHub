@@ -24,8 +24,38 @@ function Chevron({ dir }: { dir: 'left' | 'right' }) {
   );
 }
 
+function Chevrons({ dir }: { dir: 'left' | 'right' }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {dir === 'right' ? (
+        <>
+          <polyline points="6 6 12 12 6 18" />
+          <polyline points="13 6 19 12 13 18" />
+        </>
+      ) : (
+        <>
+          <polyline points="18 6 12 12 18 18" />
+          <polyline points="11 6 5 12 11 18" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 interface DrawerProps {
   open: boolean;
+  /** 收起态：只保留右侧窄轨道（展开按钮 + 标签封面） */
+  collapsed?: boolean;
+  /** 切换收起 / 展开 */
+  onToggleCollapse?: () => void;
   tabs: DrawerTab[];
   activeTabId: string | null;
   playingId: string | null;
@@ -47,7 +77,7 @@ interface DrawerProps {
 }
 
 export default function CollectionDrawer({
-  open, tabs, activeTabId, playingId, downloadingIds,
+  open, collapsed = false, onToggleCollapse, tabs, activeTabId, playingId, downloadingIds,
   onSelectTab, onCloseTab, onCloseAll,
   onPlaySong, onDownloadSong, onDownloadSongs, onRetryActive, onRetrySong, resolvingId, autoResolving,
 }: DrawerProps) {
@@ -155,6 +185,54 @@ export default function CollectionDrawer({
   const incomplete = !!detail && songs.length > 0 && (flacCount < total || pendingCount > 0 || upstreamCount > 0);
   const error = active?.error;
 
+  // 收起态：窄轨道只放展开按钮和各标签封面，点击封面直接切到该标签并展开。
+  if (collapsed) {
+    return (
+      <aside
+        className={`drawer drawer--collapsed${open ? ' open' : ''}`}
+        role="dialog"
+        aria-label="歌单 / 歌手 / 专辑（已收起）"
+        aria-hidden={!open}
+      >
+        <button
+          type="button"
+          className="drawer__expand"
+          onClick={onToggleCollapse}
+          aria-label="展开抽屉"
+          title="展开抽屉"
+        >
+          <Chevrons dir="left" />
+        </button>
+        <div className="drawer__rail-tabs">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className={`rail-tab${t.id === activeTabId ? ' rail-tab--active' : ''}`}
+              title={t.title}
+              aria-label={`展开并查看 ${t.title}`}
+              onClick={() => {
+                onSelectTab(t.id);
+                onToggleCollapse?.();
+              }}
+            >
+              {t.cover ? (
+                <img
+                  className="rail-tab__cover"
+                  src={coverUrl(t.cover)}
+                  alt=""
+                  onError={(e) => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden'; }}
+                />
+              ) : (
+                <span className="rail-tab__cover rail-tab__cover--ph" aria-hidden="true" />
+              )}
+            </button>
+          ))}
+        </div>
+      </aside>
+    );
+  }
+
   return (
     <aside
       className={`drawer${open ? ' open' : ''}`}
@@ -195,7 +273,6 @@ export default function CollectionDrawer({
                 <span className="dtab__cover dtab__cover--ph" aria-hidden="true" />
               )}
               <span className="dtab__name">{t.title}</span>
-              {t.loading && <span className="dtab__spin" aria-hidden="true" />}
               <button
                 type="button"
                 className="dtab__close"
@@ -221,10 +298,33 @@ export default function CollectionDrawer({
             <CloseIcon />
           </button>
         )}
+        <button
+          type="button"
+          className="drawer__collapse"
+          onClick={onToggleCollapse}
+          aria-label="收起抽屉"
+          title="收起抽屉"
+        >
+          <Chevrons dir="right" />
+        </button>
       </div>
 
       <div className="drawer__body">
-        {loading && <div className="skeleton sk-row" style={{ height: 96 }} />}
+        {loading && (
+          <div className="drawer__loading" role="status" aria-live="polite">
+            <div className="loading-state">
+              <span className="spinner" aria-hidden="true" />
+              <div className="loading-state__text">
+                <p className="loading-state__title">正在加载歌单…</p>
+                <p className="loading-state__sub">正在读取曲目列表，稍候自动展示</p>
+              </div>
+            </div>
+            <div className="loading-progress" aria-hidden="true"><span /></div>
+            {Array.from({ length: 5 }).map((_, i) => (
+              <div key={i} className="skeleton sk-row" />
+            ))}
+          </div>
+        )}
         {!loading && !detail && error && (
           <div className="drawer__error">
             <p className="drawer__error-title">加载失败</p>
