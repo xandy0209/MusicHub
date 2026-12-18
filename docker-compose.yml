@@ -7,6 +7,9 @@
 services:
   resonate:
     # build: .
+    # 默认用阿里云 ACR（国内拉取快）；如需 fnOS 自动检测更新提示，可改用 Docker Hub 地址：
+    #   image: xandy0209/musichub:latest
+    # 海外备用源：ghcr.io/xandy0209/musichub:latest
     image: crpi-279qcm9u4zya3ofn.cn-hangzhou.personal.cr.aliyuncs.com/xandy0416/musichub:latest
     container_name: resonate
     ports:
