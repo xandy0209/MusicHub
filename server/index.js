@@ -73,20 +73,39 @@ async function probeHttp(url, timeoutMs = 8000) {
   }
 }
 
-app.get('/api/health', async (req, res) => {
-  const base = { ok: true, platforms: listPlatforms() };
-  if (!req.query.deep) return res.json(base);
+// 深度自检进行中时复用同一个 Promise：连点「开始自检」或同时多端触发时，
+// 不会重复打上游（跳板对同一 IP 每秒约 5 次就要限流，重复探测会把自检自己打成 429）。
+let deepHealthInflight = null;
+// 成功结果短暂复用：刚测完 8 秒内再点「开始自检」直接回放上次结果，
+// 避免把跳板那点限流额度（实测约 4 次/6 秒窗口）耗在重复探测上——
+// 一次完整自检要打 3 个请求（Solara 搜索 + 取直链 + JOOX 搜索），连点两次必被 429。
+// 只缓存成功结果：失败时用户点重测会立即真实重跑。
+const DEEP_HEALTH_CACHE_MS = 8000;
+let deepHealthCache = null; // { at, deep }
+async function runDeepHealth() {
+  // Solara 与 JOOX 共用同一个跳板域名（music-api.gdstudio.xyz），串行探测：
+  // 同时发起两条到同一 Cloudflare 站点的 TLS 连接不仅没必要，还更容易撞上握手抖动 /
+  // 上游 429 限流；串行多花约 1~3 秒，换来更稳的结论。
+  const jumpProbes = (async () => {
+    const s = await probeSolara();
+    const j = await probeJoox(); // JOOX 独立曲库：真实单曲搜索（真 FLAC 取链仍走 Solara 的 source=joox）
+    return { solara: s, joox: j };
+  })();
 
-  const [dns, internet, netease, neteaseDetail, solara, joox, qq, migu] = await Promise.all([
+  const [dns, internet, netease, neteaseDetail, jump, qq, migu] = await Promise.all([
     Promise.all(DNS_TARGETS.map(async ([host, label]) => ({ host, label, ...(await probeDns(host)) }))),
     probeHttp('https://www.baidu.com'),
     probeNetease(),
     probeNeteaseDetail(), // 歌单详情专用探活：整张歌单元数据（返回体大，可能比搜索慢一个数量级）
-    probeSolara(),
-    probeJoox(), // JOOX 独立曲库：真实单曲搜索（真 FLAC 取链仍走 Solara 的 source=joox）
+    jumpProbes,
     probeQQ(), // QQ 音乐：真实歌单搜索（本系统仅作歌单来源）
     probeMigu(), // 咪咕音乐：真实歌单搜索（本系统仅作歌单来源）
   ]);
+  const { solara, joox } = jump;
+
+  // 上游限流（429 / 1015）说明「服务可达、只是请求太密」，不是故障；文案上要区分，
+  // 避免用户看到「不可用」误以为整站挂了（实际上等几秒再点就好）。
+  const isRateLimited = (p) => /429|1015|限流/.test((p && p.error) || '');
 
   const verdict = [];
   for (const d of dns) if (!d.ok) verdict.push(`DNS 解析失败：${d.host} → ${d.error}`);
@@ -100,23 +119,61 @@ app.get('/api/health', async (req, res) => {
     );
   }
   if (!solara.ok) {
-    verdict.push(`曲库跳板不可用 → ${solara.error}`);
-    markSolaraUnreachable(); // 记下跳板不可用，使后续播放/解析秒走网易云兜底
+    verdict.push(
+      isRateLimited(solara)
+        ? `Solara 曲库跳板被上游暂时限流（非故障，稍后重试即可）→ ${solara.error}`
+        : `Solara 曲库跳板不可用（搜索 + 取直链探活）→ ${solara.error}`
+    );
+    // 仅真正不可达才熔断；单纯限流不应让后续播放全部降级，等让路窗口过去即可恢复。
+    if (!isRateLimited(solara)) markSolaraUnreachable();
   }
-  if (!joox.ok) verdict.push(`JOOX 曲库搜索不可用 → ${joox.error}`);
+  if (!joox.ok) {
+    verdict.push(
+      isRateLimited(joox)
+        ? `JOOX 曲库搜索被上游暂时限流（非故障，稍后重试即可）→ ${joox.error}`
+        : `JOOX 曲库搜索不可用 → ${joox.error}`
+    );
+  }
   if (!qq.ok) verdict.push(`QQ 音乐歌单搜索不可用 → ${qq.error}`);
   if (!migu.ok) verdict.push(`咪咕音乐歌单搜索不可用 → ${migu.error}`);
 
-  res.json({
-    ...base,
-    deep: {
-      allOk: verdict.length === 0,
-      verdict: verdict.length ? verdict : ['全部正常：域名可解析、公网可达、上游搜索能返回结果。'],
-      dns,
-      internet,
-      adapters: { netease, neteaseDetail, solara, joox, qq, migu },
-    },
-  });
+  const deep = {
+    allOk: verdict.length === 0,
+    verdict: verdict.length ? verdict : ['全部正常：域名可解析、公网可达、上游搜索能返回结果。'],
+    dns,
+    internet,
+    adapters: { netease, neteaseDetail, solara, joox, qq, migu },
+  };
+  if (deep.allOk) deepHealthCache = { at: Date.now(), deep };
+  return deep;
+}
+
+app.get('/api/health', async (req, res) => {
+  const base = { ok: true, platforms: listPlatforms() };
+  if (!req.query.deep) return res.json(base);
+  if (deepHealthCache && Date.now() - deepHealthCache.at < DEEP_HEALTH_CACHE_MS) {
+    return res.json({ ...base, deep: deepHealthCache.deep });
+  }
+  if (!deepHealthInflight) {
+    deepHealthInflight = runDeepHealth().finally(() => {
+      deepHealthInflight = null;
+    });
+  }
+  try {
+    const deep = await deepHealthInflight;
+    res.json({ ...base, deep });
+  } catch (e) {
+    res.status(500).json({
+      ...base,
+      deep: {
+        allOk: false,
+        verdict: [`自检执行异常：${(e && e.message) || e}`],
+        dns: [],
+        internet: { ok: false, error: String((e && e.message) || e) },
+        adapters: {},
+      },
+    });
+  }
 });
 
 // 平台列表（含接入状态）
@@ -432,6 +489,9 @@ app.get('/api/song/url', async (req, res) => {
   const { platform, id, src, dur, pref } = req.query;
   const adapter = adapterMap[String(platform)];
   if (!adapter || !adapter.connected) return res.status(404).json({ error: '平台未接入' });
+  // bg=1：前端后台自动解析/批量下载触发，走后台优先级（1）并少重试，
+  // 不抢占用户点击播放/下载的名额；用户点击走用户优先级（0）可插队。
+  const isBg = req.query.bg === '1' || req.query.bg === 'true';
   // 用户点击优先：若这首歌还在预热队列里排队，先摘掉，避免「用户等、后台还在替它重试」。
   dropPrefetch(String(id), src ? String(src) : undefined);
   // dur：曲目真实时长（秒），用于短片段识别；pref：flac=无损优先 / mp3=标准音质优先。
@@ -442,7 +502,14 @@ app.get('/api/song/url', async (req, res) => {
       src ? String(src) : undefined,
       // deferTransient：无损优先档遇到限流/超时时留作「待解析」而非降级 MP3。
       // 播放/下载代理走 resolveRawUrl，不传此开关，仍会降级 MP3 兜底（见下方 /api/play）。
-      { pref, duration: durNum, timeoutMs: 22000, retries: 1, byUser: true, deferTransient: true }
+      {
+        pref,
+        duration: durNum,
+        timeoutMs: 22000,
+        retries: isBg ? 0 : 1,
+        byUser: !isBg,
+        deferTransient: true,
+      }
     );
     if (!info || !info.url) {
       // verdict 由 resolve-url.js 判定：
@@ -473,9 +540,9 @@ app.get('/api/song/url', async (req, res) => {
 app.post('/api/prefetch', (req, res) => {
   const { items, reset, pref } = req.body || {};
   if (!Array.isArray(items)) return res.status(400).json({ error: '缺少 items' });
-  // 上限 200 条：预热是「帮用户抢时间」的优化，不能变成批量解析入口去压上游。
-  // 透传 pref：预热必须与用户随后点击用同一音质档，否则预热了也对不上（缓存键不同）。
-  const r = enqueuePrefetch(items.slice(0, 200), { reset: !!reset, pref });
+  // 上限 50 条（队列实际只保留最近 8 首，见 prefetch.js）：预热是「帮用户抢时间」的优化，
+  // 不能变成批量解析入口去压上游。透传 pref：预热必须与用户随后点击用同一音质档。
+  const r = enqueuePrefetch(items.slice(0, 50), { reset: !!reset, pref });
   return res.json({ ...r, stats: prefetchStats() });
 });
 

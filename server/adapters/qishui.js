@@ -12,7 +12,7 @@
 // 限制（诚实说明）：汽水不支持"关键词搜索单曲/歌手/专辑"，只能导入歌单；若搜索框
 // 输入的是汽水分享链接，则解析出该歌单；否则返回空结果 + 引导提示。
 
-import { resolveByName } from './solara.js';
+import { resolveByName, acquireSolaraSlot, markSolaraRateLimited } from './solara.js';
 
 const UA_MOBILE =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) ' +
@@ -385,7 +385,13 @@ function artistList(v) {
 // 候选打分：返回 [歌名分, 歌手分] 或 null（直接淘汰）
 async function libSearch(name, source) {
   const url = `${LIB_BASE}?types=search&source=${source}&name=${encodeURIComponent(name)}&count=5&pages=1&s=${Math.random().toString(16).slice(2, 18)}`;
+  // 与 Solara 共用同一个跳板域名与 IP 限流额度：统一走出口限速队列（后台优先级）
+  await acquireSolaraSlot(1);
   const res = await fetch(url, { headers: { Accept: 'application/json', 'User-Agent': UA_MOBILE } });
+  if (res.status === 429) {
+    markSolaraRateLimited();
+    return [];
+  }
   const data = await res.json();
   return Array.isArray(data) ? data : [];
 }
@@ -461,7 +467,12 @@ async function trackUrl(name, artist) {
   if (!r) return null;
   const urlApi = `${LIB_BASE}?types=url&source=${r.source}&id=${encodeURIComponent(r.cand.id)}`;
   try {
+    await acquireSolaraSlot(1);
     const res = await fetch(urlApi, { headers: { Accept: 'application/json', 'User-Agent': UA_MOBILE } });
+    if (res.status === 429) {
+      markSolaraRateLimited();
+      return null;
+    }
     const body = await res.json();
     if (!body || !body.url) return null;
     const fmt = (body.url.split('?')[0].split('.').pop() || 'mp3').toUpperCase();

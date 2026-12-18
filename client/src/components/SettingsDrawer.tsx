@@ -17,6 +17,8 @@ interface SettingsDrawerProps {
   onDownloadModeChange: (m: 'nas' | 'local') => void;
   qualityPref: QualityPref;
   onQualityPrefChange: (p: QualityPref) => void;
+  /** 自检全部正常时回调：用于清除前端残留的「上游故障」横幅与行标记 */
+  onHealthOk?: () => void;
 }
 
 const LIMIT_OPTIONS = [5, 10, 15, 20, 25, 30, 50, 100, 200];
@@ -35,6 +37,7 @@ export default function SettingsDrawer({
   onDownloadModeChange,
   qualityPref,
   onQualityPrefChange,
+  onHealthOk,
 }: SettingsDrawerProps) {
   useEffect(() => {
     if (!open) return;
@@ -100,7 +103,9 @@ export default function SettingsDrawer({
     setDiagLoading(true);
     setDiagError('');
     try {
-      setDiag(await deepHealth());
+      const res = await deepHealth();
+      setDiag(res);
+      if (res.deep.allOk) onHealthOk?.();
     } catch (e) {
       setDiag(null);
       setDiagError(e instanceof Error ? e.message : '自检请求失败');
@@ -135,20 +140,22 @@ export default function SettingsDrawer({
       });
     }
     diagRows.push({
-      label: 'Solara 曲库跳板（单曲直链）',
+      label: 'Solara 曲库跳板（搜索 + 直链）',
       ok: d.adapters.solara.ok,
       detail: d.adapters.solara.ok
-        ? `${d.adapters.solara.sample ?? 0} 条命中 · ${d.adapters.solara.ms}ms`
+        ? `搜索 ${d.adapters.solara.sample ?? 0} 条${d.adapters.solara.cached ? '（缓存）' : ''}${d.adapters.solara.link ? ' · 直链可用' : ''} · ${d.adapters.solara.ms}ms`
         : d.adapters.solara.error || '失败',
-      hint: '只用于单曲直链解析（不作为搜索源）。自检是一次真实检索请求，需经公共节点回源，正常约 1 秒、上游繁忙时可达 10~17 秒（超时上限 20 秒，与实际取链口径一致）。已解析成功并缓存的曲目不受此刻自检结果影响。',
+      hint: '只用于单曲直链解析（不作为搜索源）。自检会先真实搜索一首歌拿到曲目 id，再用与播放相同的取链接口真实取一次直链（两段各 20 秒超时）；搜索正常时会在短时间内复用缓存（标「缓存」），直链始终真实取一次。所有出口请求共用限速队列（约 3 次/6 秒窗口），不会再因连点自检触发上游限流；自检通过会同时清除之前的临时熔断标记。',
     });
     if (d.adapters.joox) {
       const jx = d.adapters.joox;
       diagRows.push({
         label: 'JOOX 曲库搜索（单曲）',
         ok: jx.ok,
-        detail: jx.ok ? `${jx.sample ?? 0} 条命中 · ${jx.ms}ms` : jx.error || '失败',
-        hint: 'JOOX 独立曲库（真 FLAC），自检为一次真实单曲搜索（超时上限 20 秒，与实际取链口径一致）；播放取链仍走 Solara 的 source=joox。',
+        detail: jx.ok
+          ? `${jx.sample ?? 0} 条命中${jx.cached ? '（缓存）' : ''} · ${jx.ms}ms`
+          : jx.error || '失败',
+        hint: 'JOOX 独立曲库（真 FLAC），自检为一次真实单曲搜索（超时上限 20 秒）；与常规搜索共用 30 分钟缓存，命中缓存时标「缓存」。播放取链仍走 Solara 的 source=joox。',
       });
     }
     if (d.adapters.qq) {
@@ -409,7 +416,8 @@ export default function SettingsDrawer({
                 <span className="set-row__hint">
                   真实请求各音乐源（DNS 解析 / 公网连通 / 上游搜索），定位「搜不到歌」是网络还是上游问题。
                   覆盖网易云、Solara 曲库跳板、JOOX、QQ 音乐和咪咕音乐。
-                  「Solara 曲库跳板」只负责单曲直链解析（不是搜索源），探活需经公共节点回源，耗时可达 10~17 秒属正常（超时上限 20 秒）。
+                  「Solara 曲库跳板」只负责单曲直链解析（不是搜索源），自检会真实搜索并实际取一次直链（两段各 20 秒超时），
+                  与播放 / 下载的取链口径一致；全部正常时会自动清除之前残留的「上游故障」提示与行标记。
                   自检结果只代表「此刻探测请求是否在限时内返回」，已解析并缓存的直链不会因此失效。
                 </span>
               </div>

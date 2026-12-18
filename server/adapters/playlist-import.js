@@ -12,7 +12,7 @@
 
 import { neteaseAdapter } from './netease.js';
 import { parseQishuiShareUrl } from './qishui.js';
-import { resolveByName, solaraAdapter, isSolaraLikelyDown, isSolaraHardDown, isSolaraRateLimitedRecent } from './solara.js';
+import { resolveByName, solaraAdapter, isSolaraLikelyDown, isSolaraHardDown, isSolaraRateLimitedRecent, isSolaraTransientRecent } from './solara.js';
 import { resolveSongUrl, normalizePref } from '../resolve-url.js';
 
 const UA =
@@ -575,6 +575,12 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
   const pool = tracks.slice(0, limit);
   const out = new Array(pool.length);
   const prefNorm = normalizePref(pref);
+  // 首屏同步解析数量：跳板有 IP 限流（约 4 次/6 秒），一次导入就并发解析几十上百首
+  // 必然触发 429、结果大面积停在「待解析」。这里只同步解析前几首，其余直接返回
+  // 待解析状态，由前端后台队列逐首走统一限速队列（用户点播可插队）。
+  // mp3 备用源是另一条上游、不限流，可多解析几首。
+  const INITIAL_RESOLVE = prefNorm === 'mp3' ? 12 : 6;
+  const initialCount = Math.min(pool.length, INITIAL_RESOLVE);
   // 整体截止：详情解析是重活（80 首逐首取直链，本地可达 20s+）。在受限网络 / 外网反代
   // 场景下极易超过网关超时 → 前端请求失败 → 抽屉整片空白。这里设整体 deadline，
   // 到点即停，未及解析的曲目保留为「待解析」条目（前端点击播放 / 下载时再按需解析），
@@ -603,6 +609,9 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
           duration: t.duration ? t.duration / 1000 : null,
           timeoutMs: prefNorm === 'mp3' ? 8000 : 15000,
           deferTransient: true,
+          // 首屏批量不重试：单次抖动就把这首留作待解析，交给前端后台队列稍后补，
+          // 避免一个 10s 连接超时重试把整次歌单导入拖到 20s 硬截止。
+          retries: 0,
         });
         const info = res.info;
         if (info && info.url) {
@@ -671,18 +680,13 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
   // 即便到点时仍有请求在飞，也立即收手返回，保证详情总时长有明确上界，
   // 不会因个别慢请求（网易云接口硬超时 10s）把外网反代拖超时。
   const parseStage = (async () => {
-    // 第一阶段：适度并发批量解析。
-    // 并发过高会被上游（Solara 跳板）限流，反而导致「整表全灰」，
-    // 因此这里用 6 路；漏掉的部分交给第二阶段补。
+    // 第一阶段：只解析首屏前 initialCount 首（默认无损 6 首 / 标准音质 12 首）。
+    // 所有请求还会经过 solara.js 的统一出口限速队列（默认 3 次/6 秒窗口），
+    // 这里并发只用于让队列保持有活干，实际发送节奏由限速队列决定，不会再触发 429。
     let idx = 0;
-    // 实测（2026-12-16）：12 路并发时 Solara 只能成 6 首，且大量请求拖到超时；
-    // 6 路并发时单首成功率明显更高。
-    // 实测（2026-12-17）：Solara 上游 Cloudflare 会对突发请求限流（返回 error code: 1015）；
-    // 限流识别与让路重试已在 solara.js 内处理（不计硬故障、短让路窗口），并发维持 6 路。
-    // 标准音质（mp3 备用源）单次仅 ~0.7s 且实测 12 路并发不限流，故放宽到 8 路。
-    const CONC = prefNorm === 'mp3' ? 8 : 6;
+    const CONC = prefNorm === 'mp3' ? 4 : 2;
     async function runner() {
-      while (idx < pool.length) {
+      while (idx < initialCount) {
         if (Date.now() > deadline) return; // 到点停止，剩余留作「待解析」
         const cur = idx++;
         const r = await resolveOne(pool[cur]);
@@ -692,27 +696,11 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
         if (r && !untrustworthyDowngrade(r)) out[cur] = hit(pool[cur], r);
       }
     }
-    await Promise.all(Array.from({ length: Math.min(CONC, pool.length || 1) }, () => runner()));
+    await Promise.all(Array.from({ length: Math.min(CONC, initialCount || 1) }, () => runner()));
 
-    // 第二阶段：对第一阶段未命中的曲目，低并发（2 路）+ 退避重试一次。
-    // 上游偶发抖动/限流时，这一步能把「整表全灰」救回成「个别失败」。
-    const failed = [];
-    // 只重试「已完成尝试但未命中」的（真正失败）；未及尝试的不在此列。
-    for (let i = 0; i < pool.length; i++) if (!out[i] && attempted.has(pool[i])) failed.push(i);
-    if (failed.length && Date.now() < deadline) {
-      let fi = 0;
-      async function retryRunner() {
-        while (fi < failed.length) {
-          if (Date.now() > deadline) return;
-          const cur = failed[fi++];
-          await new Promise((r) => setTimeout(r, 150 + Math.floor(Math.random() * 200)));
-          const r = await resolveOne(pool[cur]);
-          attempted.add(pool[cur]);
-          if (r && !untrustworthyDowngrade(r)) out[cur] = hit(pool[cur], r);
-        }
-      }
-      await Promise.all(Array.from({ length: Math.min(2, failed.length) }, () => retryRunner()));
-    }
+    // 不再做第二阶段的重试：首屏批次里没解析出来的（网络抖动/上游慢）直接留作「待解析」，
+    // 由前端后台队列稍后逐首补（走统一限速队列、后台优先级）。这样导入接口不会被
+    // 单首慢请求拖到 20s 硬截止（实测第二阶段重试会把导入拖满 ~22s 才返回）。
   })();
 
   // 硬截止：给在飞请求一点收尾余量（+1.5s），到点无论解析进度如何都返回。
@@ -735,7 +723,10 @@ async function resolveFlacTracks(tracks, fromPlatform, limit = 80, deadlineMs = 
     const t = pool[i];
     // 标准音质优先时，批量阶段 mp3 源 miss 不判定为「无音源」（Solara 可能有），
     // 统一留作待解析，点击时再按完整链路（mp3 → Solara）兜底；避免把可播曲目显示成「暂无音源」。
-    const pending = !attempted.has(t) || prefNorm === 'mp3' || rateLimited;
+    // 网络抖动/超时导致的「暂时取不到」（transient）也不能标成确认无源：
+    // 它和限流一样只是此刻拿不到，留作待解析交给后台队列稍后重试。
+    const transient = isSolaraTransientRecent(30000);
+    const pending = !attempted.has(t) || prefNorm === 'mp3' || rateLimited || transient;
     out[i] = {
       id: String(t.id || `t${i}`),
       platform: 'solara',

@@ -368,23 +368,37 @@ export default function App() {
   // 按需解析单曲直链：把 netease id 经 Solara 跳板解析为完整 FLAC。
   // 已解析（format 有值）或已确认失败（resolveFailed）则直接返回，不再打接口。
   // prefOverride：降级曲目点「重新取无损」时强制用 flac 档重解析（即使全局偏好是 mp3）。
-  async function resolveSong(song: Song, prefOverride?: QualityPref): Promise<Song> {
+  async function resolveSong(
+    song: Song,
+    prefOverride?: QualityPref,
+    opts?: { bg?: boolean }
+  ): Promise<Song> {
     if (song.format || song.resolveFailed) return song;
     const key = `${song.platform}:${song.id}`;
     const existing = inflightResolveRef.current.get(key);
     if (existing) return existing;
-    const p = resolveSongInner(song, prefOverride).finally(() => {
+    const p = resolveSongInner(song, prefOverride, opts).finally(() => {
       if (inflightResolveRef.current.get(key) === p) inflightResolveRef.current.delete(key);
     });
     inflightResolveRef.current.set(key, p);
     return p;
   }
 
-  async function resolveSongInner(song: Song, prefOverride?: QualityPref): Promise<Song> {
+  async function resolveSongInner(
+    song: Song,
+    prefOverride?: QualityPref,
+    opts?: { bg?: boolean }
+  ): Promise<Song> {
     try {
       // 传时长（毫秒→秒）给后端做短片段识别；无时长则后端按无时长处理。
       const durSec = song.duration ? Math.round(song.duration / 1000) : null;
-      const info = await resolveSongUrl(song.id, song.src || 'netease', durSec, prefOverride || qualityPref);
+      const info = await resolveSongUrl(
+        song.id,
+        song.src || 'netease',
+        durSec,
+        prefOverride || qualityPref,
+        opts
+      );
       // 无损暂时取不到（限流/超时）：后端明确标记 pending，不是「没音源」。
       // 保持待解析态（不标 resolveFailed），后台队列稍后单发重试即可拿到真 FLAC。
       if (info && info.pending) {
@@ -460,7 +474,7 @@ export default function App() {
   // 把「当前这一屏最可能被点的前几首」交给后端后台解析，用户真正点播放时直接命中
   // 后端的 urlCache（新鲜期 10 分钟），从 10~17 秒降到几十毫秒。
   // 为什么不预热整屏：直链只活 20~30 分钟，预热太多到用户点开时早已过期，纯属白烧上游。
-  const PREFETCH_LIMIT = 10;
+  const PREFETCH_LIMIT = 6;
   function warmUpSongs(songs: Song[]) {
     // 上游已知故障时不再投递预热：只会白等、白占队列，且后端也会自己暂停。
     if (upstreamDown) return;
@@ -490,7 +504,7 @@ export default function App() {
       while (idx < items.length) {
         if (Date.now() > deadline) return;
         const cur = items[idx++];
-        const r = await resolveSong(cur);
+        const r = await resolveSong(cur, undefined, { bg: true });
         out.push(r);
       }
     }
@@ -559,7 +573,7 @@ export default function App() {
         if (!alive()) return;
         autoActiveRef.current += 1;
         try {
-          const r = await resolveSong(cur);
+          const r = await resolveSong(cur, undefined, { bg: true });
           // 上游整体故障（503）：继续跑只会整表标红，停止本标签队列；恢复后可用「重新解析」。
           if (!r.format && r.resolveError === 'upstream') stopped = true;
         } finally {
@@ -633,7 +647,7 @@ export default function App() {
         if (!alive()) return;
         autoActiveRef.current += 1;
         try {
-          const r = await resolveSong(cur);
+          const r = await resolveSong(cur, undefined, { bg: true });
           if (!r.format && r.resolveError === 'upstream') stopped = true;
         } finally {
           autoActiveRef.current -= 1;
@@ -1128,6 +1142,7 @@ export default function App() {
         onDownloadModeChange={setDownloadMode}
         qualityPref={qualityPref}
         onQualityPrefChange={setQualityPref}
+        onHealthOk={clearUpstreamMarks}
         onClearDownloads={() => {
           setDownloads([]);
           pushToast('已清空下载记录');

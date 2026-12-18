@@ -137,7 +137,8 @@ export function resolveSongUrl(
   id: string,
   src = 'netease',
   duration: number | null = null,
-  pref?: QualityPref
+  pref?: QualityPref,
+  opts?: { bg?: boolean }
 ): Promise<SongUrlInfo> {
   const p = new URLSearchParams({ platform: 'solara', id: String(id) });
   p.set('src', src);
@@ -145,6 +146,8 @@ export function resolveSongUrl(
   if (duration) p.set('dur', String(Math.round(duration)));
   // pref：flac=无损优先 / mp3=标准音质优先（320K，约 1 秒出链）
   if (pref) p.set('pref', pref);
+  // bg=1：后台自动解析/批量下载，走后端低优先级队列（用户点击可插队）
+  if (opts?.bg) p.set('bg', '1');
   return get<SongUrlInfo>(`${BASE}/song/url?${p.toString()}`);
 }
 
@@ -237,6 +240,10 @@ export interface DeepHealthProbe {
   tracks?: number;
   trackIds?: number;
   timeoutMs?: number;
+  // Solara 探活：link=true 表示已真实取到直链；stage=search/url 表示失败发生在哪个阶段
+  link?: boolean;
+  cached?: boolean;
+  stage?: 'search' | 'url';
   error?: string | null;
 }
 export interface DeepHealth {

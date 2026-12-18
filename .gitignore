@@ -15,3 +15,6 @@ client/vite.config.ts.timestamp-*.mjs
 # 测试用截图
 _*.png
 
+# 运行时缓存（搜索/直链缓存持久化文件）
+config/solara-cache.json
+

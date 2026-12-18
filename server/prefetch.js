@@ -12,8 +12,8 @@ import { hasFreshUrl, isSolaraLikelyDown } from './adapters/solara.js';
 import { hasFreshMp3Url } from './adapters/mp3.js';
 import { resolveSongUrl, normalizePref } from './resolve-url.js';
 
-const CONC = Math.max(1, Number(process.env.PREFETCH_CONC || 2));
-const MAX_QUEUE = Math.max(0, Number(process.env.PREFETCH_MAX || 30));
+const CONC = Math.max(1, Number(process.env.PREFETCH_CONC || 1));
+const MAX_QUEUE = Math.max(0, Number(process.env.PREFETCH_MAX || 8));
 // 连续失败到这个数就认定上游在限流/降级：清空队列并静默 60s，别继续加压。
 const FAIL_LIMIT = 3;
 const PAUSE_MS = 60 * 1000;
